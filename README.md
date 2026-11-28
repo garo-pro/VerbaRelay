@@ -138,6 +138,9 @@ All calls need `Authorization: Bearer <api token>`.
 | `format` | `json` | `json`, `text`, `srt` or `vtt` |
 | `stream` | `false` | Server-Sent Events with live segments |
 | `split` | `true` | Allow splitting long recordings across peers |
+| `peer` | any | Peer id or name (comma separated or repeated for several) that must handle the request; needs `allow_peer_selection`. Use the id for a name that contains a comma |
+| `peer_mode` | `require` | With `peer`: `require` fails the request if the peer cannot take it, `prefer` falls back to normal scoring |
+| `exclude_peer` | none | Peer id or name that must never handle the request (repeat the field for several) |
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" \
@@ -164,6 +167,8 @@ JSON response:
 With `stream=true` the response is an event stream: `queued`, `notice`, `assigned` (which peer took which part), `segment` (live text with timestamps), and finally `done` (the JSON above) or `error`. Segments of split recordings can arrive out of order across parts; `done` is always in order.
 
 **Model policy.** `[models] enforce = true` makes every peer use the server's model. With `allow_request_override = true` a request may pick another model from `allowed`; peers download it on first use. With `allow_request_override = false` the requested model is ignored and the response says so in `notices` (JSON and stream) or in the `X-VerbaRelay-Notice` header (text, SRT, VTT).
+
+**Peer selection.** Ids and names come from `GET /api/v1/status`. With `[api] allow_peer_selection = true` a request can pin itself to a peer (`peer=my-desktop`), prefer one (`peer_mode=prefer`) or avoid one (`exclude_peer=shared-cpu`). A required peer that is offline makes the job wait up to `queue_timeout_secs` and then fail with status 502; one that declines or fails the job makes it fail right away. Split recordings obey the same restriction. The option defaults to `false`; then the fields are ignored and the response says so in `notices`.
 
 Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
 

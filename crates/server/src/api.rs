@@ -11,6 +11,12 @@
 //! | format    | json (default), text, srt or vtt                                |
 //! | stream    | "true" for Server-Sent Events with live segments                |
 //! | split     | "false" to never split the recording across peers               |
+//! | peer      | peer id or name (comma separated or repeated) that must be used |
+//! | peer_mode | "require" (default) or "prefer" (fall back to other peers)      |
+//! | exclude_peer | peer id or name that must never be used (repeatable)         |
+//!
+//! The peer fields only work with `[api] allow_peer_selection = true`. A peer whose
+//! name contains a comma can only be selected with `peer` by its id.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -35,7 +41,7 @@ use crate::audio;
 use crate::auth;
 use crate::db::JobRecord;
 use crate::formats::{FinalTranscript, OutputFormat};
-use crate::scheduler::{Job, JobEvent, JobHandle};
+use crate::scheduler::{Job, JobEvent, JobHandle, PeerFilter};
 
 /// `GET /api/v1/health`: liveness probe without details.
 pub async fn health(State(app): State<SharedState>) -> Json<serde_json::Value> {
@@ -115,6 +121,52 @@ struct RequestFields {
     format: Option<String>,
     stream: bool,
     split: Option<bool>,
+    peer: Vec<String>,
+    peer_mode: Option<String>,
+    exclude_peer: Vec<String>,
+}
+
+fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Applies the peer selection policy. Returns the filter and notices for the caller.
+fn resolve_peers(
+    allow_peer_selection: bool,
+    only: Vec<String>,
+    exclude: Vec<String>,
+    mode: Option<&str>,
+) -> Result<(PeerFilter, Vec<String>), ApiError> {
+    let mode = mode.map(str::trim).filter(|m| !m.is_empty());
+    if only.is_empty() && exclude.is_empty() && mode.is_none() {
+        return Ok((PeerFilter::default(), Vec::new()));
+    }
+    // Check the policy before validating anything: ignored fields must not cause errors.
+    if !allow_peer_selection {
+        let notice = "The requested peer selection was not used: this server does not allow requests to choose peers."
+            .to_string();
+        return Ok((PeerFilter::default(), vec![notice]));
+    }
+    let mut notices = Vec::new();
+    let prefer = match mode {
+        None => false,
+        Some(_) if only.is_empty() => {
+            notices.push("peer_mode was ignored because no peer was given.".to_string());
+            false
+        }
+        Some(m) if m.eq_ignore_ascii_case("require") => false,
+        Some(m) if m.eq_ignore_ascii_case("prefer") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "peer_mode must be 'require' or 'prefer', got '{other}'"
+            )));
+        }
+    };
+    Ok((PeerFilter { only, prefer, exclude }, notices))
 }
 
 fn parse_bool(value: &str) -> Result<bool, ApiError> {
@@ -147,6 +199,15 @@ async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError
             "format" => fields.format = Some(value),
             "stream" => fields.stream = parse_bool(&value)?,
             "split" => fields.split = Some(parse_bool(&value)?),
+            "peer" => fields.peer.extend(split_list(&value)),
+            "peer_mode" => fields.peer_mode = Some(value),
+            // Repeatable instead of comma separated, so names with commas work.
+            "exclude_peer" => {
+                let value = value.trim();
+                if !value.is_empty() {
+                    fields.exclude_peer.push(value.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -206,7 +267,13 @@ pub async fn transcribe(
     }
     let guard = ActiveJobGuard::acquire(&app, token_id)?;
 
-    let fields = read_fields(multipart).await?;
+    let mut fields = read_fields(multipart).await?;
+    let (peers, peer_notices) = resolve_peers(
+        app.config.api.allow_peer_selection,
+        std::mem::take(&mut fields.peer),
+        std::mem::take(&mut fields.exclude_peer),
+        fields.peer_mode.as_deref(),
+    )?;
     let (data, file_name) = fields
         .file
         .ok_or_else(|| ApiError::bad_request("the 'file' field is required"))?;
@@ -217,7 +284,8 @@ pub async fn transcribe(
         }
     };
     let language = validate_language(fields.language)?;
-    let (model, notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
+    let (model, mut notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
+    notices.extend(peer_notices);
 
     let pcm = tokio::task::spawn_blocking(move || audio::decode(data, file_name.as_deref()))
         .await
@@ -229,7 +297,7 @@ pub async fn transcribe(
     let split = &app.config.splitting;
     let mut points = Vec::new();
     if split.enabled && fields.split != Some(false) && duration_ms >= split.min_duration_secs * 1000 {
-        let idle = app.scheduler.idle_peers_for(model.as_ref());
+        let idle = app.scheduler.idle_peers_for(model.as_ref(), &peers);
         let by_length = (duration_ms / 1000 / split.min_part_secs) as usize;
         let parts = idle.min(split.max_parts).min(by_length);
         if parts >= 2 {
@@ -237,7 +305,7 @@ pub async fn transcribe(
         }
     }
 
-    let handle = Job::create(model.clone(), language, fields.translate, pcm.samples, &points);
+    let handle = Job::create(model.clone(), language, fields.translate, pcm.samples, &points, peers);
     let job = handle.job.clone();
     info!(
         job = %job.id,
@@ -423,4 +491,35 @@ fn stream_response(
     });
 
     Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn peer_fields_are_ignored_without_errors_when_selection_is_off() {
+        let (filter, notices) = resolve_peers(false, names(&["a"]), vec![], Some("preferred")).unwrap();
+        assert!(filter.is_empty());
+        assert_eq!(notices.len(), 1);
+        let (filter, notices) = resolve_peers(false, vec![], vec![], Some("prefer")).unwrap();
+        assert!(filter.is_empty());
+        assert_eq!(notices.len(), 1);
+        let (_, notices) = resolve_peers(false, vec![], vec![], None).unwrap();
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn peer_mode_is_validated_and_needs_a_peer() {
+        assert!(resolve_peers(true, names(&["a"]), vec![], Some("preferred")).is_err());
+        let (filter, notices) = resolve_peers(true, names(&["a"]), vec![], Some(" Prefer ")).unwrap();
+        assert!(filter.prefer && notices.is_empty());
+        let (filter, notices) = resolve_peers(true, vec![], names(&["b"]), Some("prefer")).unwrap();
+        assert!(!filter.prefer);
+        assert!(notices[0].contains("peer_mode was ignored"), "{notices:?}");
+    }
 }

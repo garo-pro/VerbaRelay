@@ -208,6 +208,55 @@ impl PartRange {
 
 type Outcome = Result<Vec<TranscriptResult>, String>;
 
+/// Restricts which peers may take a job (chosen by the API caller).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerFilter {
+    /// Peer ids or names the job is meant for.
+    pub only: Vec<String>,
+    /// With `only`: fall back to any peer when none of them is connected or all declined.
+    pub prefer: bool,
+    /// Peer ids or names that must never get the job.
+    pub exclude: Vec<String>,
+}
+
+impl PeerFilter {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.only.is_empty() && self.exclude.is_empty()
+    }
+
+    /// Whether the job must run on one of the listed peers (no fallback).
+    fn requires(&self) -> bool {
+        !self.only.is_empty() && !self.prefer
+    }
+
+    fn matches(entry: &str, id: Uuid, name: &str) -> bool {
+        entry.eq_ignore_ascii_case(&id.to_string()) || entry == name || entry.eq_ignore_ascii_case(name)
+    }
+
+    fn excluded(&self, id: Uuid, name: &str) -> bool {
+        self.exclude.iter().any(|e| Self::matches(e, id, name))
+    }
+
+    fn listed(&self, id: Uuid, name: &str) -> bool {
+        self.only.iter().any(|e| Self::matches(e, id, name))
+    }
+
+    /// Whether a peer may be used at all (ignoring the `prefer` fallback).
+    fn allows(&self, id: Uuid, name: &str) -> bool {
+        !self.excluded(id, name) && (self.only.is_empty() || self.listed(id, name))
+    }
+
+    /// Whether a peer could end up with the job, counting the `prefer` fallback.
+    fn may_use(&self, id: Uuid, name: &str) -> bool {
+        if self.prefer {
+            !self.excluded(id, name)
+        } else {
+            self.allows(id, name)
+        }
+    }
+}
+
 /// A transcription request.
 pub struct Job {
     pub id: Uuid,
@@ -218,6 +267,7 @@ pub struct Job {
     pub parts: Vec<PartRange>,
     pub created: Instant,
     pub cancel: CancellationToken,
+    pub peers: PeerFilter,
     pcm: Arc<Vec<i16>>,
     results: Mutex<Vec<Option<TranscriptResult>>>,
     events: mpsc::UnboundedSender<JobEvent>,
@@ -239,6 +289,7 @@ impl Job {
         translate: bool,
         pcm: Vec<i16>,
         split_points: &[usize],
+        peers: PeerFilter,
     ) -> JobHandle {
         let mut bounds = vec![0];
         bounds.extend_from_slice(split_points);
@@ -263,6 +314,7 @@ impl Job {
             parts,
             created: Instant::now(),
             cancel: CancellationToken::new(),
+            peers,
             pcm: Arc::new(pcm),
             events: events_tx,
             outcome: Mutex::new(Some(outcome_tx)),
@@ -340,6 +392,8 @@ struct WorkItem {
     tried: Mutex<HashSet<Uuid>>,
     attempts: AtomicU32,
     enqueued_at: Instant,
+    /// Why the last peer did not finish this part (shown when no peer is left).
+    last_error: Mutex<Option<String>>,
 }
 
 struct PeerSlot {
@@ -525,13 +579,13 @@ impl Scheduler {
     }
 
     /// Number of free peers that could take a job with this model right now.
-    pub fn idle_peers_for(&self, model: Option<&ModelSpec>) -> usize {
+    pub fn idle_peers_for(&self, model: Option<&ModelSpec>, filter: &PeerFilter) -> usize {
         self.state
             .lock()
             .unwrap()
             .peers
             .values()
-            .filter(|s| s.is_free() && s.has_model(model))
+            .filter(|s| s.is_free() && s.has_model(model) && filter.may_use(s.conn.id, &s.conn.name))
             .count()
     }
 
@@ -571,6 +625,7 @@ impl Scheduler {
                 tried: Mutex::new(HashSet::new()),
                 attempts: AtomicU32::new(0),
                 enqueued_at: Instant::now(),
+                last_error: Mutex::new(None),
             }));
         }
         drop(state);
@@ -608,6 +663,12 @@ impl Scheduler {
                 ));
                 continue;
             }
+            if let Some(reason) = Self::unsatisfiable(&state, &item) {
+                state.queue.remove(index);
+                warn!(job = %item.job.id, part = item.part, %reason, "requested peer cannot take the job");
+                item.job.fail(reason);
+                continue;
+            }
             if let Some(peer_id) = Self::pick_peer(&state, &item) {
                 let slot = state.peers.get_mut(&peer_id).expect("picked peer exists");
                 slot.assigned = Some(item.key);
@@ -621,13 +682,74 @@ impl Scheduler {
         }
     }
 
-    fn pick_peer(state: &State, item: &WorkItem) -> Option<Uuid> {
-        let model = item.job.model.as_ref();
+    /// A job restricted to certain peers cannot proceed once all of them declined
+    /// or failed it: there is no point in waiting for the queue timeout. A listed
+    /// peer that is not connected (yet) keeps the job waiting.
+    fn unsatisfiable(state: &State, item: &WorkItem) -> Option<String> {
+        let filter = &item.job.peers;
+        if !filter.requires() {
+            return None;
+        }
         let tried = item.tried.lock().unwrap();
+        let exhausted = filter.only.iter().all(|entry| {
+            let mut matching = state
+                .peers
+                .values()
+                .filter(|s| PeerFilter::matches(entry, s.conn.id, &s.conn.name))
+                .peekable();
+            matching.peek().is_some()
+                && matching.all(|s| filter.excluded(s.conn.id, &s.conn.name) || tried.contains(&s.conn.id))
+        });
+        exhausted.then(|| {
+            let mut reason = format!(
+                "the requested peer ({}) could not process the job",
+                filter.only.join(", ")
+            );
+            if let Some(error) = item.last_error.lock().unwrap().as_deref() {
+                reason.push_str(": ");
+                reason.push_str(error);
+            }
+            reason
+        })
+    }
+
+    fn pick_peer(state: &State, item: &WorkItem) -> Option<Uuid> {
+        let filter = &item.job.peers;
+        let tried = item.tried.lock().unwrap();
+        // With `prefer`, listed peers go first; everybody else as soon as none of them
+        // can take the job right now (offline, busy, without the model or tried).
+        if filter.prefer && !filter.only.is_empty() {
+            let model = item.job.model.as_ref();
+            let preferred = state
+                .peers
+                .values()
+                .filter(|s| {
+                    filter.listed(s.conn.id, &s.conn.name)
+                        && !filter.excluded(s.conn.id, &s.conn.name)
+                        && s.is_free()
+                        && s.has_model(model)
+                        && !tried.contains(&s.conn.id)
+                })
+                .max_by(|a, b| a.rank().total_cmp(&b.rank()));
+            if let Some(preferred) = preferred {
+                return Some(preferred.conn.id);
+            }
+            return Self::best(state, item, &tried, |s| !filter.excluded(s.conn.id, &s.conn.name));
+        }
+        Self::best(state, item, &tried, |s| filter.allows(s.conn.id, &s.conn.name))
+    }
+
+    fn best(
+        state: &State,
+        item: &WorkItem,
+        tried: &HashSet<Uuid>,
+        allowed: impl Fn(&PeerSlot) -> bool,
+    ) -> Option<Uuid> {
+        let model = item.job.model.as_ref();
         let best = state
             .peers
             .values()
-            .filter(|s| s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id))
+            .filter(|s| allowed(s) && s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id))
             .max_by(|a, b| a.rank().total_cmp(&b.rank()));
         if let Some(best) = best {
             return Some(best.conn.id);
@@ -638,14 +760,14 @@ impl Scheduler {
         if state
             .peers
             .values()
-            .any(|s| s.models.contains(&model.name) || s.downloading.contains(&model.name))
+            .any(|s| allowed(s) && (s.models.contains(&model.name) || s.downloading.contains(&model.name)))
         {
             return None;
         }
         state
             .peers
             .values()
-            .filter(|s| s.is_free() && !tried.contains(&s.conn.id))
+            .filter(|s| allowed(s) && s.is_free() && !tried.contains(&s.conn.id))
             .max_by(|a, b| a.rank().total_cmp(&b.rank()))
             .map(|s| s.conn.id)
     }
@@ -754,6 +876,7 @@ impl Scheduler {
                 } else {
                     item.tried.lock().unwrap().insert(conn.id);
                 }
+                *item.last_error.lock().unwrap() = Some(format!("{} declined the job ({reason})", conn.name));
                 record.status = "declined";
                 record.error = Some(reason);
                 self.finish_record(&record);
@@ -763,7 +886,13 @@ impl Scheduler {
             }
             None => {
                 info!(peer = %conn.name, "peer did not answer the offer in time");
-                item.tried.lock().unwrap().insert(conn.id);
+                *item.last_error.lock().unwrap() = Some(format!("{} did not answer the offer in time", conn.name));
+                if job.peers.requires() {
+                    // A slow answer is no refusal: ask the required peer again after a pause.
+                    self.mark_busy(conn.id);
+                } else {
+                    item.tried.lock().unwrap().insert(conn.id);
+                }
                 record.status = "offer_timeout";
                 self.finish_record(&record);
                 self.release(conn.id, &item);
@@ -809,10 +938,15 @@ impl Scheduler {
                 warn!(job = %job.id, part = item.part, peer = %conn.name, %error, retryable, "job part failed");
                 record.error = Some(error.clone());
                 self.finish_record(&record);
-                item.tried.lock().unwrap().insert(conn.id);
-                self.release(conn.id, &item);
                 let attempts = item.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                if retryable && attempts < self.config.scheduling.max_attempts {
+                let retry = retryable && attempts < self.config.scheduling.max_attempts;
+                // A required peer gets its retries too; others move on to the next peer.
+                if !(retry && job.peers.requires()) {
+                    item.tried.lock().unwrap().insert(conn.id);
+                }
+                *item.last_error.lock().unwrap() = Some(format!("{} failed: {error}", conn.name));
+                self.release(conn.id, &item);
+                if retry {
                     self.requeue(item);
                 } else {
                     job.fail(format!("transcription failed: {error}"));
@@ -985,7 +1119,7 @@ mod tests {
                             job_id,
                             OfferAnswer {
                                 accept,
-                                reason: (!accept).then(|| "busy".into()),
+                                reason: (!accept).then(|| "declined".into()),
                             },
                         );
                     }
@@ -1046,7 +1180,14 @@ mod tests {
         let (fast, fast_handle) = spawn_fake_peer(&scheduler, 20.0, true);
 
         let pcm = vec![1i16; 16_000 * 3];
-        let handle = Job::create(verbarelay_protocol::models::find("tiny"), None, false, pcm, &[]);
+        let handle = Job::create(
+            verbarelay_protocol::models::find("tiny"),
+            None,
+            false,
+            pcm,
+            &[],
+            PeerFilter::default(),
+        );
         scheduler.submit(handle.job.clone());
         let results = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
             .await
@@ -1059,6 +1200,208 @@ mod tests {
         let _ = fast.tx.send(Outbound::Close).await;
         assert_eq!(fast_handle.await.unwrap(), 1);
         assert_eq!(slow_handle.await.unwrap(), 0);
+    }
+
+    async fn run_filtered(scheduler: &Arc<Scheduler>, filter: PeerFilter) -> Outcome {
+        let pcm = vec![1i16; 16_000 * 3];
+        let handle = Job::create(verbarelay_protocol::models::find("tiny"), None, false, pcm, &[], filter);
+        scheduler.submit(handle.job.clone());
+        tokio::time::timeout(Duration::from_secs(5), handle.outcome)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn restricted_jobs_only_run_on_the_requested_peer() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (slow, slow_handle) = spawn_fake_peer(&scheduler, 2.0, true);
+        let (fast, fast_handle) = spawn_fake_peer(&scheduler, 20.0, true);
+
+        let only_slow = PeerFilter {
+            only: vec![slow.name.clone()],
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, only_slow).await.unwrap();
+        let exclude_fast = PeerFilter {
+            exclude: vec![fast.id.to_string()],
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, exclude_fast).await.unwrap();
+
+        let _ = slow.tx.send(Outbound::Close).await;
+        let _ = fast.tx.send(Outbound::Close).await;
+        assert_eq!(slow_handle.await.unwrap(), 2);
+        assert_eq!(fast_handle.await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn required_peer_that_declines_fails_the_job_without_using_others() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
+        let (good, good_handle) = spawn_fake_peer(&scheduler, 50.0, true);
+
+        let require = PeerFilter {
+            only: vec![grumpy.name.clone()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("requested peer"), "{err}");
+
+        // `prefer` falls back to the other peer once the preferred one declined.
+        let prefer = PeerFilter {
+            only: vec![grumpy.name.clone()],
+            prefer: true,
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, prefer).await.unwrap();
+        let _ = good.tx.send(Outbound::Close).await;
+        assert_eq!(good_handle.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn required_peers_that_are_not_connected_keep_the_job_waiting() {
+        let mut config = (*test_config()).clone();
+        config.scheduling.queue_timeout_secs = 2;
+        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        tokio::spawn(scheduler.clone().run());
+        let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
+
+        let require = PeerFilter {
+            only: vec![grumpy.name.clone(), "reconnecting-peer".into()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("within 2 seconds"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn required_peer_gets_retries_and_the_caller_sees_why_it_failed() {
+        let mut config = (*test_config()).clone();
+        config.scheduling.max_attempts = 2;
+        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        tokio::spawn(scheduler.clone().run());
+        let (tx, mut rx) = mpsc::channel(64);
+        let conn = Arc::new(PeerConn::new(
+            Uuid::new_v4(),
+            "flaky".into(),
+            PeerKeypair::generate().public_bytes(),
+            tx,
+        ));
+        scheduler.add_peer(
+            conn.clone(),
+            device(),
+            vec!["tiny".into()],
+            false,
+            Some(1.0),
+            Some("tiny".into()),
+        );
+        let offers = Arc::new(AtomicU32::new(0));
+        let (peer, counter) = (conn.clone(), offers.clone());
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let Outbound::Json(ServerMessage::Offer { job_id, .. }) = msg {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    peer.resolve_offer(
+                        job_id,
+                        OfferAnswer {
+                            accept: true,
+                            reason: None,
+                        },
+                    );
+                    let peer = peer.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if let Some(job) = peer.active.lock().unwrap().values().next() {
+                            let _ = job.events.send(PartEvent::Failed {
+                                error: "connection lost".into(),
+                                retryable: true,
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
+        let require = PeerFilter {
+            only: vec!["flaky".into()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("connection lost"), "{err}");
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn declining_required_peer_reason_reaches_the_caller() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
+        let require = PeerFilter {
+            only: vec![grumpy.name.clone()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("declined the job (declined)"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn idle_peer_count_includes_the_prefer_fallback() {
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        let (a, _) = spawn_fake_peer(&scheduler, 1.0, true);
+        let (b, _) = spawn_fake_peer(&scheduler, 2.0, true);
+        let _ = spawn_fake_peer(&scheduler, 3.0, true);
+        let model = verbarelay_protocol::models::find("tiny");
+        let require = PeerFilter {
+            only: vec!["offline-box".into()],
+            exclude: vec![a.name.clone()],
+            ..PeerFilter::default()
+        };
+        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &require), 0);
+        let prefer = PeerFilter {
+            prefer: true,
+            ..require
+        };
+        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &prefer), 2);
+        let only_b = PeerFilter {
+            only: vec![b.name.clone()],
+            ..PeerFilter::default()
+        };
+        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &only_b), 1);
+    }
+
+    #[tokio::test]
+    async fn preferred_peer_that_is_busy_falls_back_to_a_free_peer() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (preferred, preferred_handle) = spawn_fake_peer(&scheduler, 50.0, true);
+        let (other, other_handle) = spawn_fake_peer(&scheduler, 1.0, true);
+        scheduler
+            .state
+            .lock()
+            .unwrap()
+            .peers
+            .get_mut(&preferred.id)
+            .unwrap()
+            .busy = true;
+
+        let prefer = PeerFilter {
+            only: vec![preferred.name.clone()],
+            prefer: true,
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, prefer).await.unwrap();
+
+        let _ = preferred.tx.send(Outbound::Close).await;
+        let _ = other.tx.send(Outbound::Close).await;
+        assert_eq!(preferred_handle.await.unwrap(), 0);
+        assert_eq!(other_handle.await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1078,6 +1421,7 @@ mod tests {
             false,
             pcm,
             &[16_000 * 4],
+            PeerFilter::default(),
         );
         scheduler.submit(handle.job.clone());
         let results = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
@@ -1164,6 +1508,7 @@ mod tests {
             false,
             vec![0; 16_000],
             &[],
+            PeerFilter::default(),
         );
         scheduler.submit(handle.job.clone());
         let outcome = tokio::time::timeout(Duration::from_secs(10), handle.outcome)
@@ -1180,7 +1525,7 @@ mod tests {
         config.scheduling.queue_timeout_secs = 0;
         let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
         tokio::spawn(scheduler.clone().run());
-        let handle = Job::create(None, None, false, vec![0; 16_000], &[]);
+        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
         scheduler.submit(handle.job.clone());
         let outcome = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
             .await
