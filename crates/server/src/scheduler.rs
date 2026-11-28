@@ -224,6 +224,11 @@ impl PeerFilter {
         self.only.is_empty() && self.exclude.is_empty()
     }
 
+    /// Whether the job must run on one of the listed peers (no fallback).
+    fn requires(&self) -> bool {
+        !self.only.is_empty() && !self.prefer
+    }
+
     fn matches(entry: &str, id: Uuid, name: &str) -> bool {
         entry.eq_ignore_ascii_case(&id.to_string()) || entry == name || entry.eq_ignore_ascii_case(name)
     }
@@ -665,23 +670,24 @@ impl Scheduler {
     }
 
     /// A job restricted to certain peers cannot proceed once all of them declined
-    /// or failed it: there is no point in waiting for the queue timeout.
+    /// or failed it: there is no point in waiting for the queue timeout. A listed
+    /// peer that is not connected (yet) keeps the job waiting.
     fn unsatisfiable(state: &State, item: &WorkItem) -> Option<String> {
         let filter = &item.job.peers;
-        if filter.only.is_empty() || filter.prefer {
+        if !filter.requires() {
             return None;
         }
         let tried = item.tried.lock().unwrap();
-        let mut any = false;
-        for slot in state.peers.values() {
-            if filter.allows(slot.conn.id, &slot.conn.name) && !filter.excluded(slot.conn.id, &slot.conn.name) {
-                any = true;
-                if !tried.contains(&slot.conn.id) {
-                    return None;
-                }
-            }
-        }
-        any.then(|| {
+        let exhausted = filter.only.iter().all(|entry| {
+            let mut matching = state
+                .peers
+                .values()
+                .filter(|s| PeerFilter::matches(entry, s.conn.id, &s.conn.name))
+                .peekable();
+            matching.peek().is_some()
+                && matching.all(|s| filter.excluded(s.conn.id, &s.conn.name) || tried.contains(&s.conn.id))
+        });
+        exhausted.then(|| {
             format!(
                 "the requested peer ({}) could not process the job",
                 filter.only.join(", ")
@@ -861,7 +867,12 @@ impl Scheduler {
             }
             None => {
                 info!(peer = %conn.name, "peer did not answer the offer in time");
-                item.tried.lock().unwrap().insert(conn.id);
+                if job.peers.requires() {
+                    // A slow answer is no refusal: ask the required peer again after a pause.
+                    self.mark_busy(conn.id);
+                } else {
+                    item.tried.lock().unwrap().insert(conn.id);
+                }
                 record.status = "offer_timeout";
                 self.finish_record(&record);
                 self.release(conn.id, &item);
@@ -1225,6 +1236,22 @@ mod tests {
         run_filtered(&scheduler, prefer).await.unwrap();
         let _ = good.tx.send(Outbound::Close).await;
         assert_eq!(good_handle.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn required_peers_that_are_not_connected_keep_the_job_waiting() {
+        let mut config = (*test_config()).clone();
+        config.scheduling.queue_timeout_secs = 2;
+        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        tokio::spawn(scheduler.clone().run());
+        let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
+
+        let require = PeerFilter {
+            only: vec![grumpy.name.clone(), "reconnecting-peer".into()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("within 2 seconds"), "{err}");
     }
 
     #[tokio::test]
