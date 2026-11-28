@@ -382,6 +382,8 @@ struct WorkItem {
     tried: Mutex<HashSet<Uuid>>,
     attempts: AtomicU32,
     enqueued_at: Instant,
+    /// Why the last peer did not finish this part (shown when no peer is left).
+    last_error: Mutex<Option<String>>,
 }
 
 struct PeerSlot {
@@ -613,6 +615,7 @@ impl Scheduler {
                 tried: Mutex::new(HashSet::new()),
                 attempts: AtomicU32::new(0),
                 enqueued_at: Instant::now(),
+                last_error: Mutex::new(None),
             }));
         }
         drop(state);
@@ -688,10 +691,15 @@ impl Scheduler {
                 && matching.all(|s| filter.excluded(s.conn.id, &s.conn.name) || tried.contains(&s.conn.id))
         });
         exhausted.then(|| {
-            format!(
+            let mut reason = format!(
                 "the requested peer ({}) could not process the job",
                 filter.only.join(", ")
-            )
+            );
+            if let Some(error) = item.last_error.lock().unwrap().as_deref() {
+                reason.push_str(": ");
+                reason.push_str(error);
+            }
+            reason
         })
     }
 
@@ -858,6 +866,7 @@ impl Scheduler {
                 } else {
                     item.tried.lock().unwrap().insert(conn.id);
                 }
+                *item.last_error.lock().unwrap() = Some(format!("{} declined the job ({reason})", conn.name));
                 record.status = "declined";
                 record.error = Some(reason);
                 self.finish_record(&record);
@@ -867,6 +876,7 @@ impl Scheduler {
             }
             None => {
                 info!(peer = %conn.name, "peer did not answer the offer in time");
+                *item.last_error.lock().unwrap() = Some(format!("{} did not answer the offer in time", conn.name));
                 if job.peers.requires() {
                     // A slow answer is no refusal: ask the required peer again after a pause.
                     self.mark_busy(conn.id);
@@ -918,10 +928,15 @@ impl Scheduler {
                 warn!(job = %job.id, part = item.part, peer = %conn.name, %error, retryable, "job part failed");
                 record.error = Some(error.clone());
                 self.finish_record(&record);
-                item.tried.lock().unwrap().insert(conn.id);
-                self.release(conn.id, &item);
                 let attempts = item.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                if retryable && attempts < self.config.scheduling.max_attempts {
+                let retry = retryable && attempts < self.config.scheduling.max_attempts;
+                // A required peer gets its retries too; others move on to the next peer.
+                if !(retry && job.peers.requires()) {
+                    item.tried.lock().unwrap().insert(conn.id);
+                }
+                *item.last_error.lock().unwrap() = Some(format!("{} failed: {error}", conn.name));
+                self.release(conn.id, &item);
+                if retry {
                     self.requeue(item);
                 } else {
                     job.fail(format!("transcription failed: {error}"));
@@ -1255,13 +1270,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_peer_gets_retries_and_the_caller_sees_why_it_failed() {
+        let mut config = (*test_config()).clone();
+        config.scheduling.max_attempts = 2;
+        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        tokio::spawn(scheduler.clone().run());
+        let (tx, mut rx) = mpsc::channel(64);
+        let conn = Arc::new(PeerConn::new(
+            Uuid::new_v4(),
+            "flaky".into(),
+            PeerKeypair::generate().public_bytes(),
+            tx,
+        ));
+        scheduler.add_peer(
+            conn.clone(),
+            device(),
+            vec!["tiny".into()],
+            false,
+            Some(1.0),
+            Some("tiny".into()),
+        );
+        let offers = Arc::new(AtomicU32::new(0));
+        let (peer, counter) = (conn.clone(), offers.clone());
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let Outbound::Json(ServerMessage::Offer { job_id, .. }) = msg {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    peer.resolve_offer(
+                        job_id,
+                        OfferAnswer {
+                            accept: true,
+                            reason: None,
+                        },
+                    );
+                    let peer = peer.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if let Some(job) = peer.active.lock().unwrap().values().next() {
+                            let _ = job.events.send(PartEvent::Failed {
+                                error: "connection lost".into(),
+                                retryable: true,
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
+        let require = PeerFilter {
+            only: vec!["flaky".into()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("connection lost"), "{err}");
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn declining_required_peer_reason_reaches_the_caller() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
+        let require = PeerFilter {
+            only: vec![grumpy.name.clone()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("declined the job (declined)"), "{err}");
+    }
+
+    #[tokio::test]
     async fn preferred_peer_that_is_busy_falls_back_to_a_free_peer() {
         let db = Arc::new(Db::open_in_memory().unwrap());
         let scheduler = Scheduler::new(test_config(), db);
         tokio::spawn(scheduler.clone().run());
         let (preferred, preferred_handle) = spawn_fake_peer(&scheduler, 50.0, true);
         let (other, other_handle) = spawn_fake_peer(&scheduler, 1.0, true);
-        scheduler.state.lock().unwrap().peers.get_mut(&preferred.id).unwrap().busy = true;
+        scheduler
+            .state
+            .lock()
+            .unwrap()
+            .peers
+            .get_mut(&preferred.id)
+            .unwrap()
+            .busy = true;
 
         let prefer = PeerFilter {
             only: vec![preferred.name.clone()],
