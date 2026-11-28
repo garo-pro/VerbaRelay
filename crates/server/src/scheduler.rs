@@ -208,6 +208,40 @@ impl PartRange {
 
 type Outcome = Result<Vec<TranscriptResult>, String>;
 
+/// Restricts which peers may take a job (chosen by the API caller).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerFilter {
+    /// Peer ids or names the job is meant for.
+    pub only: Vec<String>,
+    /// With `only`: fall back to any peer when none of them is connected or all declined.
+    pub prefer: bool,
+    /// Peer ids or names that must never get the job.
+    pub exclude: Vec<String>,
+}
+
+impl PeerFilter {
+    pub fn is_empty(&self) -> bool {
+        self.only.is_empty() && self.exclude.is_empty()
+    }
+
+    fn matches(entry: &str, id: Uuid, name: &str) -> bool {
+        entry.eq_ignore_ascii_case(&id.to_string()) || entry == name || entry.eq_ignore_ascii_case(name)
+    }
+
+    fn excluded(&self, id: Uuid, name: &str) -> bool {
+        self.exclude.iter().any(|e| Self::matches(e, id, name))
+    }
+
+    fn listed(&self, id: Uuid, name: &str) -> bool {
+        self.only.iter().any(|e| Self::matches(e, id, name))
+    }
+
+    /// Whether a peer may be used at all (ignoring the `prefer` fallback).
+    fn allows(&self, id: Uuid, name: &str) -> bool {
+        !self.excluded(id, name) && (self.only.is_empty() || self.listed(id, name))
+    }
+}
+
 /// A transcription request.
 pub struct Job {
     pub id: Uuid,
@@ -218,6 +252,7 @@ pub struct Job {
     pub parts: Vec<PartRange>,
     pub created: Instant,
     pub cancel: CancellationToken,
+    pub peers: PeerFilter,
     pcm: Arc<Vec<i16>>,
     results: Mutex<Vec<Option<TranscriptResult>>>,
     events: mpsc::UnboundedSender<JobEvent>,
@@ -239,6 +274,7 @@ impl Job {
         translate: bool,
         pcm: Vec<i16>,
         split_points: &[usize],
+        peers: PeerFilter,
     ) -> JobHandle {
         let mut bounds = vec![0];
         bounds.extend_from_slice(split_points);
@@ -263,6 +299,7 @@ impl Job {
             parts,
             created: Instant::now(),
             cancel: CancellationToken::new(),
+            peers,
             pcm: Arc::new(pcm),
             events: events_tx,
             outcome: Mutex::new(Some(outcome_tx)),
@@ -525,13 +562,13 @@ impl Scheduler {
     }
 
     /// Number of free peers that could take a job with this model right now.
-    pub fn idle_peers_for(&self, model: Option<&ModelSpec>) -> usize {
+    pub fn idle_peers_for(&self, model: Option<&ModelSpec>, filter: &PeerFilter) -> usize {
         self.state
             .lock()
             .unwrap()
             .peers
             .values()
-            .filter(|s| s.is_free() && s.has_model(model))
+            .filter(|s| s.is_free() && s.has_model(model) && filter.allows(s.conn.id, &s.conn.name))
             .count()
     }
 
@@ -608,6 +645,12 @@ impl Scheduler {
                 ));
                 continue;
             }
+            if let Some(reason) = Self::unsatisfiable(&state, &item) {
+                state.queue.remove(index);
+                warn!(job = %item.job.id, part = item.part, %reason, "requested peer cannot take the job");
+                item.job.fail(reason);
+                continue;
+            }
             if let Some(peer_id) = Self::pick_peer(&state, &item) {
                 let slot = state.peers.get_mut(&peer_id).expect("picked peer exists");
                 slot.assigned = Some(item.key);
@@ -621,13 +664,63 @@ impl Scheduler {
         }
     }
 
-    fn pick_peer(state: &State, item: &WorkItem) -> Option<Uuid> {
-        let model = item.job.model.as_ref();
+    /// A job restricted to certain peers cannot proceed once all of them declined
+    /// or failed it: there is no point in waiting for the queue timeout.
+    fn unsatisfiable(state: &State, item: &WorkItem) -> Option<String> {
+        let filter = &item.job.peers;
+        if filter.only.is_empty() || filter.prefer {
+            return None;
+        }
         let tried = item.tried.lock().unwrap();
+        let mut any = false;
+        for slot in state.peers.values() {
+            if filter.allows(slot.conn.id, &slot.conn.name) && !filter.excluded(slot.conn.id, &slot.conn.name) {
+                any = true;
+                if !tried.contains(&slot.conn.id) {
+                    return None;
+                }
+            }
+        }
+        any.then(|| {
+            format!(
+                "the requested peer ({}) could not process the job",
+                filter.only.join(", ")
+            )
+        })
+    }
+
+    fn pick_peer(state: &State, item: &WorkItem) -> Option<Uuid> {
+        let filter = &item.job.peers;
+        let tried = item.tried.lock().unwrap();
+        // With `prefer`, listed peers go first; everybody else only if none of them
+        // is connected (or all of them were tried).
+        if filter.prefer && !filter.only.is_empty() {
+            let preferred_usable = state.peers.values().any(|s| {
+                filter.listed(s.conn.id, &s.conn.name)
+                    && !filter.excluded(s.conn.id, &s.conn.name)
+                    && !tried.contains(&s.conn.id)
+            });
+            if preferred_usable {
+                return Self::best(state, item, &tried, |s| {
+                    filter.listed(s.conn.id, &s.conn.name) && !filter.excluded(s.conn.id, &s.conn.name)
+                });
+            }
+            return Self::best(state, item, &tried, |s| !filter.excluded(s.conn.id, &s.conn.name));
+        }
+        Self::best(state, item, &tried, |s| filter.allows(s.conn.id, &s.conn.name))
+    }
+
+    fn best(
+        state: &State,
+        item: &WorkItem,
+        tried: &HashSet<Uuid>,
+        allowed: impl Fn(&PeerSlot) -> bool,
+    ) -> Option<Uuid> {
+        let model = item.job.model.as_ref();
         let best = state
             .peers
             .values()
-            .filter(|s| s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id))
+            .filter(|s| allowed(s) && s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id))
             .max_by(|a, b| a.rank().total_cmp(&b.rank()));
         if let Some(best) = best {
             return Some(best.conn.id);
@@ -638,14 +731,14 @@ impl Scheduler {
         if state
             .peers
             .values()
-            .any(|s| s.models.contains(&model.name) || s.downloading.contains(&model.name))
+            .any(|s| allowed(s) && (s.models.contains(&model.name) || s.downloading.contains(&model.name)))
         {
             return None;
         }
         state
             .peers
             .values()
-            .filter(|s| s.is_free() && !tried.contains(&s.conn.id))
+            .filter(|s| allowed(s) && s.is_free() && !tried.contains(&s.conn.id))
             .max_by(|a, b| a.rank().total_cmp(&b.rank()))
             .map(|s| s.conn.id)
     }
@@ -985,7 +1078,7 @@ mod tests {
                             job_id,
                             OfferAnswer {
                                 accept,
-                                reason: (!accept).then(|| "busy".into()),
+                                reason: (!accept).then(|| "declined".into()),
                             },
                         );
                     }
@@ -1046,7 +1139,14 @@ mod tests {
         let (fast, fast_handle) = spawn_fake_peer(&scheduler, 20.0, true);
 
         let pcm = vec![1i16; 16_000 * 3];
-        let handle = Job::create(verbarelay_protocol::models::find("tiny"), None, false, pcm, &[]);
+        let handle = Job::create(
+            verbarelay_protocol::models::find("tiny"),
+            None,
+            false,
+            pcm,
+            &[],
+            PeerFilter::default(),
+        );
         scheduler.submit(handle.job.clone());
         let results = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
             .await
@@ -1059,6 +1159,67 @@ mod tests {
         let _ = fast.tx.send(Outbound::Close).await;
         assert_eq!(fast_handle.await.unwrap(), 1);
         assert_eq!(slow_handle.await.unwrap(), 0);
+    }
+
+    async fn run_filtered(scheduler: &Arc<Scheduler>, filter: PeerFilter) -> Outcome {
+        let pcm = vec![1i16; 16_000 * 3];
+        let handle = Job::create(verbarelay_protocol::models::find("tiny"), None, false, pcm, &[], filter);
+        scheduler.submit(handle.job.clone());
+        tokio::time::timeout(Duration::from_secs(5), handle.outcome)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn restricted_jobs_only_run_on_the_requested_peer() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (slow, slow_handle) = spawn_fake_peer(&scheduler, 2.0, true);
+        let (fast, fast_handle) = spawn_fake_peer(&scheduler, 20.0, true);
+
+        let only_slow = PeerFilter {
+            only: vec![slow.name.clone()],
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, only_slow).await.unwrap();
+        let exclude_fast = PeerFilter {
+            exclude: vec![fast.id.to_string()],
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, exclude_fast).await.unwrap();
+
+        let _ = slow.tx.send(Outbound::Close).await;
+        let _ = fast.tx.send(Outbound::Close).await;
+        assert_eq!(slow_handle.await.unwrap(), 2);
+        assert_eq!(fast_handle.await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn required_peer_that_declines_fails_the_job_without_using_others() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
+        let (good, good_handle) = spawn_fake_peer(&scheduler, 50.0, true);
+
+        let require = PeerFilter {
+            only: vec![grumpy.name.clone()],
+            ..PeerFilter::default()
+        };
+        let err = run_filtered(&scheduler, require).await.unwrap_err();
+        assert!(err.contains("requested peer"), "{err}");
+
+        // `prefer` falls back to the other peer once the preferred one declined.
+        let prefer = PeerFilter {
+            only: vec![grumpy.name.clone()],
+            prefer: true,
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, prefer).await.unwrap();
+        let _ = good.tx.send(Outbound::Close).await;
+        assert_eq!(good_handle.await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1078,6 +1239,7 @@ mod tests {
             false,
             pcm,
             &[16_000 * 4],
+            PeerFilter::default(),
         );
         scheduler.submit(handle.job.clone());
         let results = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
@@ -1164,6 +1326,7 @@ mod tests {
             false,
             vec![0; 16_000],
             &[],
+            PeerFilter::default(),
         );
         scheduler.submit(handle.job.clone());
         let outcome = tokio::time::timeout(Duration::from_secs(10), handle.outcome)
@@ -1180,7 +1343,7 @@ mod tests {
         config.scheduling.queue_timeout_secs = 0;
         let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
         tokio::spawn(scheduler.clone().run());
-        let handle = Job::create(None, None, false, vec![0; 16_000], &[]);
+        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
         scheduler.submit(handle.job.clone());
         let outcome = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
             .await

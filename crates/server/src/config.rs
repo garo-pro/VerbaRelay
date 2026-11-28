@@ -22,6 +22,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub splitting: SplittingSection,
     #[serde(default)]
+    pub api: ApiSection,
+    #[serde(default)]
     pub rate_limit: RateLimitSection,
     #[serde(default)]
     pub logging: LoggingSection,
@@ -83,6 +85,14 @@ pub struct ModelsSection {
     /// Models that are not in the built-in catalog.
     #[serde(default)]
     pub custom: Vec<ModelSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSection {
+    /// API requests may choose or exclude peers (`peer`, `peer_mode`, `exclude_peer`).
+    #[serde(default)]
+    pub allow_peer_selection: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

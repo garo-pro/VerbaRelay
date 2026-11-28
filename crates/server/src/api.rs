@@ -11,6 +11,11 @@
 //! | format    | json (default), text, srt or vtt                                |
 //! | stream    | "true" for Server-Sent Events with live segments                |
 //! | split     | "false" to never split the recording across peers               |
+//! | peer      | peer id or name (comma separated for several) that must be used |
+//! | peer_mode | "require" (default) or "prefer" (fall back to other peers)      |
+//! | exclude_peer | peer id or name that must never be used (repeatable)         |
+//!
+//! The peer fields only work with `[api] allow_peer_selection = true`.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -35,7 +40,7 @@ use crate::audio;
 use crate::auth;
 use crate::db::JobRecord;
 use crate::formats::{FinalTranscript, OutputFormat};
-use crate::scheduler::{Job, JobEvent, JobHandle};
+use crate::scheduler::{Job, JobEvent, JobHandle, PeerFilter};
 
 /// `GET /api/v1/health`: liveness probe without details.
 pub async fn health(State(app): State<SharedState>) -> Json<serde_json::Value> {
@@ -115,6 +120,46 @@ struct RequestFields {
     format: Option<String>,
     stream: bool,
     split: Option<bool>,
+    peer: Vec<String>,
+    peer_mode: Option<String>,
+    exclude_peer: Vec<String>,
+}
+
+fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Applies the peer selection policy. Returns the filter and notices for the caller.
+fn resolve_peers(
+    app: &SharedState,
+    only: Vec<String>,
+    exclude: Vec<String>,
+    mode: Option<&str>,
+) -> Result<(PeerFilter, Vec<String>), ApiError> {
+    let prefer = match mode.map(|m| m.trim().to_ascii_lowercase()) {
+        None => false,
+        Some(m) if m.is_empty() || m == "require" => false,
+        Some(m) if m == "prefer" => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "peer_mode must be 'require' or 'prefer', got '{other}'"
+            )));
+        }
+    };
+    let filter = PeerFilter { only, prefer, exclude };
+    if filter.is_empty() {
+        return Ok((PeerFilter::default(), Vec::new()));
+    }
+    if !app.config.api.allow_peer_selection {
+        let notice = "The requested peer selection was not used: this server does not allow requests to choose peers."
+            .to_string();
+        return Ok((PeerFilter::default(), vec![notice]));
+    }
+    Ok((filter, Vec::new()))
 }
 
 fn parse_bool(value: &str) -> Result<bool, ApiError> {
@@ -147,6 +192,9 @@ async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError
             "format" => fields.format = Some(value),
             "stream" => fields.stream = parse_bool(&value)?,
             "split" => fields.split = Some(parse_bool(&value)?),
+            "peer" => fields.peer.extend(split_list(&value)),
+            "peer_mode" => fields.peer_mode = Some(value),
+            "exclude_peer" => fields.exclude_peer.extend(split_list(&value)),
             _ => {}
         }
     }
@@ -206,7 +254,13 @@ pub async fn transcribe(
     }
     let guard = ActiveJobGuard::acquire(&app, token_id)?;
 
-    let fields = read_fields(multipart).await?;
+    let mut fields = read_fields(multipart).await?;
+    let (peers, peer_notices) = resolve_peers(
+        &app,
+        std::mem::take(&mut fields.peer),
+        std::mem::take(&mut fields.exclude_peer),
+        fields.peer_mode.as_deref(),
+    )?;
     let (data, file_name) = fields
         .file
         .ok_or_else(|| ApiError::bad_request("the 'file' field is required"))?;
@@ -217,7 +271,8 @@ pub async fn transcribe(
         }
     };
     let language = validate_language(fields.language)?;
-    let (model, notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
+    let (model, mut notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
+    notices.extend(peer_notices);
 
     let pcm = tokio::task::spawn_blocking(move || audio::decode(data, file_name.as_deref()))
         .await
@@ -229,7 +284,7 @@ pub async fn transcribe(
     let split = &app.config.splitting;
     let mut points = Vec::new();
     if split.enabled && fields.split != Some(false) && duration_ms >= split.min_duration_secs * 1000 {
-        let idle = app.scheduler.idle_peers_for(model.as_ref());
+        let idle = app.scheduler.idle_peers_for(model.as_ref(), &peers);
         let by_length = (duration_ms / 1000 / split.min_part_secs) as usize;
         let parts = idle.min(split.max_parts).min(by_length);
         if parts >= 2 {
@@ -237,7 +292,7 @@ pub async fn transcribe(
         }
     }
 
-    let handle = Job::create(model.clone(), language, fields.translate, pcm.samples, &points);
+    let handle = Job::create(model.clone(), language, fields.translate, pcm.samples, &points, peers);
     let job = handle.job.clone();
     info!(
         job = %job.id,
