@@ -692,18 +692,23 @@ impl Scheduler {
     fn pick_peer(state: &State, item: &WorkItem) -> Option<Uuid> {
         let filter = &item.job.peers;
         let tried = item.tried.lock().unwrap();
-        // With `prefer`, listed peers go first; everybody else only if none of them
-        // is connected (or all of them were tried).
+        // With `prefer`, listed peers go first; everybody else as soon as none of them
+        // can take the job right now (offline, busy, without the model or tried).
         if filter.prefer && !filter.only.is_empty() {
-            let preferred_usable = state.peers.values().any(|s| {
-                filter.listed(s.conn.id, &s.conn.name)
-                    && !filter.excluded(s.conn.id, &s.conn.name)
-                    && !tried.contains(&s.conn.id)
-            });
-            if preferred_usable {
-                return Self::best(state, item, &tried, |s| {
-                    filter.listed(s.conn.id, &s.conn.name) && !filter.excluded(s.conn.id, &s.conn.name)
-                });
+            let model = item.job.model.as_ref();
+            let preferred = state
+                .peers
+                .values()
+                .filter(|s| {
+                    filter.listed(s.conn.id, &s.conn.name)
+                        && !filter.excluded(s.conn.id, &s.conn.name)
+                        && s.is_free()
+                        && s.has_model(model)
+                        && !tried.contains(&s.conn.id)
+                })
+                .max_by(|a, b| a.rank().total_cmp(&b.rank()));
+            if let Some(preferred) = preferred {
+                return Some(preferred.conn.id);
             }
             return Self::best(state, item, &tried, |s| !filter.excluded(s.conn.id, &s.conn.name));
         }
@@ -1220,6 +1225,28 @@ mod tests {
         run_filtered(&scheduler, prefer).await.unwrap();
         let _ = good.tx.send(Outbound::Close).await;
         assert_eq!(good_handle.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn preferred_peer_that_is_busy_falls_back_to_a_free_peer() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(test_config(), db);
+        tokio::spawn(scheduler.clone().run());
+        let (preferred, preferred_handle) = spawn_fake_peer(&scheduler, 50.0, true);
+        let (other, other_handle) = spawn_fake_peer(&scheduler, 1.0, true);
+        scheduler.state.lock().unwrap().peers.get_mut(&preferred.id).unwrap().busy = true;
+
+        let prefer = PeerFilter {
+            only: vec![preferred.name.clone()],
+            prefer: true,
+            ..PeerFilter::default()
+        };
+        run_filtered(&scheduler, prefer).await.unwrap();
+
+        let _ = preferred.tx.send(Outbound::Close).await;
+        let _ = other.tx.send(Outbound::Close).await;
+        assert_eq!(preferred_handle.await.unwrap(), 0);
+        assert_eq!(other_handle.await.unwrap(), 1);
     }
 
     #[tokio::test]
