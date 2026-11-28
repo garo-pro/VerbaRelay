@@ -245,6 +245,15 @@ impl PeerFilter {
     fn allows(&self, id: Uuid, name: &str) -> bool {
         !self.excluded(id, name) && (self.only.is_empty() || self.listed(id, name))
     }
+
+    /// Whether a peer could end up with the job, counting the `prefer` fallback.
+    fn may_use(&self, id: Uuid, name: &str) -> bool {
+        if self.prefer {
+            !self.excluded(id, name)
+        } else {
+            self.allows(id, name)
+        }
+    }
 }
 
 /// A transcription request.
@@ -575,7 +584,7 @@ impl Scheduler {
             .unwrap()
             .peers
             .values()
-            .filter(|s| s.is_free() && s.has_model(model) && filter.allows(s.conn.id, &s.conn.name))
+            .filter(|s| s.is_free() && s.has_model(model) && filter.may_use(s.conn.id, &s.conn.name))
             .count()
     }
 
@@ -1338,6 +1347,31 @@ mod tests {
         };
         let err = run_filtered(&scheduler, require).await.unwrap_err();
         assert!(err.contains("declined the job (declined)"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn idle_peer_count_includes_the_prefer_fallback() {
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        let (a, _) = spawn_fake_peer(&scheduler, 1.0, true);
+        let (b, _) = spawn_fake_peer(&scheduler, 2.0, true);
+        let _ = spawn_fake_peer(&scheduler, 3.0, true);
+        let model = verbarelay_protocol::models::find("tiny");
+        let require = PeerFilter {
+            only: vec!["offline-box".into()],
+            exclude: vec![a.name.clone()],
+            ..PeerFilter::default()
+        };
+        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &require), 0);
+        let prefer = PeerFilter {
+            prefer: true,
+            ..require
+        };
+        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &prefer), 2);
+        let only_b = PeerFilter {
+            only: vec![b.name.clone()],
+            ..PeerFilter::default()
+        };
+        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &only_b), 1);
     }
 
     #[tokio::test]
