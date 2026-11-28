@@ -135,31 +135,37 @@ fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
 
 /// Applies the peer selection policy. Returns the filter and notices for the caller.
 fn resolve_peers(
-    app: &SharedState,
+    allow_peer_selection: bool,
     only: Vec<String>,
     exclude: Vec<String>,
     mode: Option<&str>,
 ) -> Result<(PeerFilter, Vec<String>), ApiError> {
-    let prefer = match mode.map(|m| m.trim().to_ascii_lowercase()) {
+    let mode = mode.map(str::trim).filter(|m| !m.is_empty());
+    if only.is_empty() && exclude.is_empty() && mode.is_none() {
+        return Ok((PeerFilter::default(), Vec::new()));
+    }
+    // Check the policy before validating anything: ignored fields must not cause errors.
+    if !allow_peer_selection {
+        let notice = "The requested peer selection was not used: this server does not allow requests to choose peers."
+            .to_string();
+        return Ok((PeerFilter::default(), vec![notice]));
+    }
+    let mut notices = Vec::new();
+    let prefer = match mode {
         None => false,
-        Some(m) if m.is_empty() || m == "require" => false,
-        Some(m) if m == "prefer" => true,
+        Some(_) if only.is_empty() => {
+            notices.push("peer_mode was ignored because no peer was given.".to_string());
+            false
+        }
+        Some(m) if m.eq_ignore_ascii_case("require") => false,
+        Some(m) if m.eq_ignore_ascii_case("prefer") => true,
         Some(other) => {
             return Err(ApiError::bad_request(format!(
                 "peer_mode must be 'require' or 'prefer', got '{other}'"
             )));
         }
     };
-    let filter = PeerFilter { only, prefer, exclude };
-    if filter.is_empty() {
-        return Ok((PeerFilter::default(), Vec::new()));
-    }
-    if !app.config.api.allow_peer_selection {
-        let notice = "The requested peer selection was not used: this server does not allow requests to choose peers."
-            .to_string();
-        return Ok((PeerFilter::default(), vec![notice]));
-    }
-    Ok((filter, Vec::new()))
+    Ok((PeerFilter { only, prefer, exclude }, notices))
 }
 
 fn parse_bool(value: &str) -> Result<bool, ApiError> {
@@ -256,7 +262,7 @@ pub async fn transcribe(
 
     let mut fields = read_fields(multipart).await?;
     let (peers, peer_notices) = resolve_peers(
-        &app,
+        app.config.api.allow_peer_selection,
         std::mem::take(&mut fields.peer),
         std::mem::take(&mut fields.exclude_peer),
         fields.peer_mode.as_deref(),
@@ -478,4 +484,35 @@ fn stream_response(
     });
 
     Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn peer_fields_are_ignored_without_errors_when_selection_is_off() {
+        let (filter, notices) = resolve_peers(false, names(&["a"]), vec![], Some("preferred")).unwrap();
+        assert!(filter.is_empty());
+        assert_eq!(notices.len(), 1);
+        let (filter, notices) = resolve_peers(false, vec![], vec![], Some("prefer")).unwrap();
+        assert!(filter.is_empty());
+        assert_eq!(notices.len(), 1);
+        let (_, notices) = resolve_peers(false, vec![], vec![], None).unwrap();
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn peer_mode_is_validated_and_needs_a_peer() {
+        assert!(resolve_peers(true, names(&["a"]), vec![], Some("preferred")).is_err());
+        let (filter, notices) = resolve_peers(true, names(&["a"]), vec![], Some(" Prefer ")).unwrap();
+        assert!(filter.prefer && notices.is_empty());
+        let (filter, notices) = resolve_peers(true, vec![], names(&["b"]), Some("prefer")).unwrap();
+        assert!(!filter.prefer);
+        assert!(notices[0].contains("peer_mode was ignored"), "{notices:?}");
+    }
 }

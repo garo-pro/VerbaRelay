@@ -220,6 +220,7 @@ pub struct PeerFilter {
 }
 
 impl PeerFilter {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.only.is_empty() && self.exclude.is_empty()
     }
