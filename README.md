@@ -138,9 +138,9 @@ All calls need `Authorization: Bearer <api token>`.
 | `format` | `json` | `json`, `text`, `srt` or `vtt` |
 | `stream` | `false` | Server-Sent Events with live segments |
 | `split` | `true` | Allow splitting long recordings across peers |
-| `peer` | any | Peer id or name (comma separated for several) that must handle the request; needs `allow_peer_selection` |
+| `peer` | any | Peer id or name (comma separated or repeated for several) that must handle the request; needs `allow_peer_selection`. Use the id for a name that contains a comma |
 | `peer_mode` | `require` | With `peer`: `require` fails the request if the peer cannot take it, `prefer` falls back to normal scoring |
-| `exclude_peer` | none | Peer id or name that must never handle the request (repeatable) |
+| `exclude_peer` | none | Peer id or name that must never handle the request (repeat the field for several) |
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" \

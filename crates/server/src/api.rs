@@ -11,11 +11,12 @@
 //! | format    | json (default), text, srt or vtt                                |
 //! | stream    | "true" for Server-Sent Events with live segments                |
 //! | split     | "false" to never split the recording across peers               |
-//! | peer      | peer id or name (comma separated for several) that must be used |
+//! | peer      | peer id or name (comma separated or repeated) that must be used |
 //! | peer_mode | "require" (default) or "prefer" (fall back to other peers)      |
 //! | exclude_peer | peer id or name that must never be used (repeatable)         |
 //!
-//! The peer fields only work with `[api] allow_peer_selection = true`.
+//! The peer fields only work with `[api] allow_peer_selection = true`. A peer whose
+//! name contains a comma can only be selected with `peer` by its id.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -200,7 +201,13 @@ async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError
             "split" => fields.split = Some(parse_bool(&value)?),
             "peer" => fields.peer.extend(split_list(&value)),
             "peer_mode" => fields.peer_mode = Some(value),
-            "exclude_peer" => fields.exclude_peer.extend(split_list(&value)),
+            // Repeatable instead of comma separated, so names with commas work.
+            "exclude_peer" => {
+                let value = value.trim();
+                if !value.is_empty() {
+                    fields.exclude_peer.push(value.to_string());
+                }
+            }
             _ => {}
         }
     }
