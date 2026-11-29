@@ -18,7 +18,7 @@ use crate::config::ServerConfig;
 use crate::db::Db;
 use crate::rate_limit::RateLimiter;
 use crate::scheduler::Scheduler;
-use crate::{api, peers};
+use crate::{api, openai, peers};
 
 /// Everything the request handlers need.
 pub struct AppState {
@@ -63,7 +63,7 @@ impl AppState {
 /// Builds the HTTP router.
 pub fn router(state: SharedState) -> axum::Router {
     let max_body = usize::try_from(state.config.server.max_upload_mb * 1024 * 1024).unwrap_or(usize::MAX);
-    axum::Router::new()
+    let mut router = axum::Router::new()
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/status", get(api::status))
         .route(
@@ -71,9 +71,20 @@ pub fn router(state: SharedState) -> axum::Router {
             post(api::transcribe).layer(DefaultBodyLimit::max(max_body)),
         )
         .route(PEER_ENROLL_PATH, post(peers::enroll))
-        .route(PEER_CONNECT_PATH, get(peers::connect))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .route(PEER_CONNECT_PATH, get(peers::connect));
+    if state.config.openai.enabled {
+        router = router
+            .route("/v1/models", get(openai::models))
+            .route(
+                "/v1/audio/transcriptions",
+                post(openai::transcriptions).layer(DefaultBodyLimit::max(max_body)),
+            )
+            .route(
+                "/v1/audio/translations",
+                post(openai::translations).layer(DefaultBodyLimit::max(max_body)),
+            );
+    }
+    router.layer(TraceLayer::new_for_http()).with_state(state)
 }
 
 /// An error answered as `{"error": "..."}`.

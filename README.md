@@ -172,6 +172,26 @@ With `stream=true` the response is an event stream: `queued`, `notice`, `assigne
 
 Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
 
+### OpenAI compatible endpoints
+
+With `[openai] enabled = true` (the default) the server also speaks OpenAI's audio API, so OpenAI SDKs and tools that let you set a base URL can use it directly. Set `[openai] enabled = false` to turn these routes off; they then answer 404.
+
+| Endpoint | Notes |
+|---|---|
+| `POST /v1/audio/transcriptions` | `file`, `model`, `language`, `response_format` (`json`, `verbose_json`, `text`, `srt`, `vtt`), `stream` |
+| `POST /v1/audio/translations` | Same, translates into English; the source language is detected |
+| `GET /v1/models` | `whisper-1` plus the models in `[models] allowed` |
+
+They use the same API tokens, rate limits, model policy and peers as `/api/v1`. OpenAI model names (`whisper-1`, `gpt-4o-transcribe`, ...) mean the server's default model; any other name is handled like `model` above. `prompt`, `temperature`, `timestamp_granularities[]` and similar tuning fields are accepted and ignored, and peer selection is not available here. `stream=true` sends `transcript.text.delta` events and a final `transcript.text.done`; streamed recordings are not split across peers so the text arrives in order. Errors use OpenAI's shape (`{"error": {"message": ..., "type": ..., "code": ...}}`) and notices arrive in `X-VerbaRelay-Notice` headers.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://transcribe.example.com:8443/v1", api_key=TOKEN)
+with open("meeting.m4a", "rb") as f:
+    print(client.audio.transcriptions.create(model="whisper-1", file=f).text)
+```
+
 ### `GET /api/v1/status`
 
 Connected peers with backend, score and state, plus the model policy.

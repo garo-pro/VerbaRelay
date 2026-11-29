@@ -67,7 +67,7 @@ pub async fn status(State(app): State<SharedState>, headers: HeaderMap) -> Resul
     })))
 }
 
-fn authenticate(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
+pub(crate) fn authenticate(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     let token = auth::bearer(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
         .ok_or_else(ApiError::unauthorized)?;
     app.db
@@ -77,7 +77,7 @@ fn authenticate(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError
 }
 
 /// Releases a token's active job slot when dropped.
-struct ActiveJobGuard {
+pub(crate) struct ActiveJobGuard {
     app: SharedState,
     token_id: Uuid,
 }
@@ -169,7 +169,7 @@ fn resolve_peers(
     Ok((PeerFilter { only, prefer, exclude }, notices))
 }
 
-fn parse_bool(value: &str) -> Result<bool, ApiError> {
+pub(crate) fn parse_bool(value: &str) -> Result<bool, ApiError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" | "" => Ok(false),
@@ -215,7 +215,7 @@ async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError
 }
 
 /// Applies the model policy. Returns the model and notices for the caller.
-fn resolve_model(
+pub(crate) fn resolve_model(
     app: &SharedState,
     requested: Option<&str>,
 ) -> Result<(Option<ModelSpec>, Vec<String>, bool), ApiError> {
@@ -244,13 +244,99 @@ fn resolve_model(
     }
 }
 
-fn validate_language(language: Option<String>) -> Result<Option<String>, ApiError> {
+pub(crate) fn validate_language(language: Option<String>) -> Result<Option<String>, ApiError> {
     match language {
         None => Ok(None),
         Some(l) if l == "auto" => Ok(None),
         Some(l) if (2..=8).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => Ok(Some(l)),
         Some(l) => Err(ApiError::bad_request(format!("invalid language code '{l}'"))),
     }
+}
+
+/// Checks the API token, its rate limit and its limit of active jobs.
+pub(crate) fn admit(app: &SharedState, headers: &HeaderMap) -> Result<(Uuid, ActiveJobGuard), ApiError> {
+    let token_id = authenticate(app, headers)?;
+    if let Err(wait) = app.api_limiter.check(&token_id) {
+        return Err(ApiError::too_many("rate limit exceeded", wait));
+    }
+    let guard = ActiveJobGuard::acquire(app, token_id)?;
+    Ok((token_id, guard))
+}
+
+/// A validated request, ready to be decoded and queued.
+pub(crate) struct Submission {
+    pub data: Vec<u8>,
+    pub file_name: Option<String>,
+    pub model: Option<ModelSpec>,
+    pub language: Option<String>,
+    pub translate: bool,
+    /// Whether the recording may be split across peers.
+    pub split: bool,
+    pub peers: PeerFilter,
+    pub notices: Vec<String>,
+    pub override_rejected: bool,
+}
+
+/// Decodes the audio, splits long recordings and queues the job.
+pub(crate) async fn submit(
+    app: SharedState,
+    token_id: Uuid,
+    guard: ActiveJobGuard,
+    started: Instant,
+    created_at: i64,
+    request: Submission,
+) -> Result<(JobContext, JobHandle), ApiError> {
+    let Submission {
+        data,
+        file_name,
+        model,
+        language,
+        translate,
+        split: split_allowed,
+        peers,
+        notices,
+        override_rejected,
+    } = request;
+    let pcm = tokio::task::spawn_blocking(move || audio::decode(data, file_name.as_deref()))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let duration_ms = pcm.duration_ms();
+
+    // Split long recordings across idle peers.
+    let split = &app.config.splitting;
+    let mut points = Vec::new();
+    if split.enabled && split_allowed && duration_ms >= split.min_duration_secs * 1000 {
+        let idle = app.scheduler.idle_peers_for(model.as_ref(), &peers);
+        let by_length = (duration_ms / 1000 / split.min_part_secs) as usize;
+        let parts = idle.min(split.max_parts).min(by_length);
+        if parts >= 2 {
+            points = audio::split_points(&pcm.samples, parts);
+        }
+    }
+
+    let handle = Job::create(model.clone(), language, translate, pcm.samples, &points, peers);
+    let job = handle.job.clone();
+    info!(
+        job = %job.id,
+        token = %token_id,
+        duration_s = duration_ms / 1000,
+        parts = job.parts.len(),
+        model = model.as_ref().map_or("peer default", |m| m.name.as_str()),
+        "job queued"
+    );
+    app.scheduler.submit(job);
+
+    let context = JobContext {
+        app,
+        token_id,
+        created_at,
+        started,
+        notices,
+        override_rejected,
+        guard,
+    };
+    Ok((context, handle))
 }
 
 /// `POST /api/v1/transcriptions`
@@ -261,11 +347,7 @@ pub async fn transcribe(
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let created_at = crate::db::now();
-    let token_id = authenticate(&app, &headers)?;
-    if let Err(wait) = app.api_limiter.check(&token_id) {
-        return Err(ApiError::too_many("rate limit exceeded", wait));
-    }
-    let guard = ActiveJobGuard::acquire(&app, token_id)?;
+    let (token_id, guard) = admit(&app, &headers)?;
 
     let mut fields = read_fields(multipart).await?;
     let (peers, peer_notices) = resolve_peers(
@@ -287,45 +369,18 @@ pub async fn transcribe(
     let (model, mut notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
     notices.extend(peer_notices);
 
-    let pcm = tokio::task::spawn_blocking(move || audio::decode(data, file_name.as_deref()))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    let duration_ms = pcm.duration_ms();
-
-    // Split long recordings across idle peers.
-    let split = &app.config.splitting;
-    let mut points = Vec::new();
-    if split.enabled && fields.split != Some(false) && duration_ms >= split.min_duration_secs * 1000 {
-        let idle = app.scheduler.idle_peers_for(model.as_ref(), &peers);
-        let by_length = (duration_ms / 1000 / split.min_part_secs) as usize;
-        let parts = idle.min(split.max_parts).min(by_length);
-        if parts >= 2 {
-            points = audio::split_points(&pcm.samples, parts);
-        }
-    }
-
-    let handle = Job::create(model.clone(), language, fields.translate, pcm.samples, &points, peers);
-    let job = handle.job.clone();
-    info!(
-        job = %job.id,
-        token = %token_id,
-        duration_s = duration_ms / 1000,
-        parts = job.parts.len(),
-        model = model.as_ref().map_or("peer default", |m| m.name.as_str()),
-        "job queued"
-    );
-    app.scheduler.submit(job.clone());
-
-    let context = JobContext {
-        app,
-        token_id,
-        created_at,
-        started,
+    let submission = Submission {
+        data,
+        file_name,
+        model,
+        language,
+        translate: fields.translate,
+        split: fields.split != Some(false),
+        peers,
         notices,
         override_rejected,
-        guard,
     };
+    let (context, handle) = submit(app, token_id, guard, started, created_at, submission).await?;
     if fields.stream {
         Ok(stream_response(context, handle).into_response())
     } else {
@@ -333,7 +388,7 @@ pub async fn transcribe(
     }
 }
 
-struct JobContext {
+pub(crate) struct JobContext {
     app: SharedState,
     token_id: Uuid,
     created_at: i64,
@@ -344,7 +399,11 @@ struct JobContext {
 }
 
 impl JobContext {
-    fn finish(&self, job: &Arc<Job>, outcome: &Result<FinalTranscript, String>) {
+    pub(crate) fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    pub(crate) fn finish(&self, job: &Arc<Job>, outcome: &Result<FinalTranscript, String>) {
         let total_ms = self.started.elapsed().as_millis() as u64;
         let record = JobRecord {
             id: job.id,
@@ -371,7 +430,7 @@ impl JobContext {
     }
 }
 
-fn assemble(job: &Job, results: Vec<TranscriptResult>, notices: Vec<String>) -> FinalTranscript {
+pub(crate) fn assemble(job: &Job, results: Vec<TranscriptResult>, notices: Vec<String>) -> FinalTranscript {
     // The language most parts agree on.
     let mut languages: Vec<&str> = results
         .iter()
@@ -396,7 +455,8 @@ fn assemble(job: &Job, results: Vec<TranscriptResult>, notices: Vec<String>) -> 
     )
 }
 
-async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFormat) -> Result<Response, ApiError> {
+/// Waits for the job, records its statistics and releases the token's job slot.
+pub(crate) async fn wait_for(context: JobContext, handle: JobHandle) -> Result<FinalTranscript, String> {
     let JobHandle { job, outcome, .. } = handle;
     // If the caller disconnects, this future is dropped and the job is cancelled.
     let cancel_on_drop = job.cancel.clone().drop_guard();
@@ -406,20 +466,29 @@ async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFor
     cancel_on_drop.disarm();
     let transcript = outcome.map(|results| assemble(&job, results, context.notices.clone()));
     context.finish(&job, &transcript);
-    drop(context.guard);
+    transcript
+}
 
-    let transcript = transcript.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e))?;
+/// Adds one `X-VerbaRelay-Notice` header per notice.
+pub(crate) fn notice_headers(response: &mut Response, notices: &[String]) {
+    for notice in notices {
+        if let Ok(value) = HeaderValue::from_str(notice) {
+            response.headers_mut().append("x-verbarelay-notice", value);
+        }
+    }
+}
+
+async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFormat) -> Result<Response, ApiError> {
+    let transcript = wait_for(context, handle)
+        .await
+        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e))?;
     let mut response = (
         [(header::CONTENT_TYPE, format.content_type())],
         transcript.render(format),
     )
         .into_response();
     if format != OutputFormat::Json {
-        for notice in &transcript.notices {
-            if let Ok(value) = HeaderValue::from_str(notice) {
-                response.headers_mut().append("x-verbarelay-notice", value);
-            }
-        }
+        notice_headers(&mut response, &transcript.notices);
     }
     Ok(response)
 }

@@ -24,6 +24,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub api: ApiSection,
     #[serde(default)]
+    pub openai: OpenAiSection,
+    #[serde(default)]
     pub rate_limit: RateLimitSection,
     #[serde(default)]
     pub logging: LoggingSection,
@@ -93,6 +95,14 @@ pub struct ApiSection {
     /// API requests may choose or exclude peers (`peer`, `peer_mode`, `exclude_peer`).
     #[serde(default)]
     pub allow_peer_selection: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiSection {
+    /// Serve the OpenAI compatible endpoints under `/v1`.
+    #[serde(default = "yes")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +235,12 @@ impl Default for ModelsSection {
             allowed: default_allowed(),
             custom: Vec::new(),
         }
+    }
+}
+
+impl Default for OpenAiSection {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -367,6 +383,20 @@ mod tests {
         assert!(config.models.enforce);
         assert!(config.models.allow_request_override);
         assert_eq!(config.enrollment.peer_token_ttl_days, 14);
+        assert!(config.openai.enabled);
+    }
+
+    #[test]
+    fn openai_section_is_optional_and_can_be_disabled() {
+        let example = EXAMPLE_CONFIG.replace("\r\n", "\n");
+        let line = "\nenabled = true\n\n[scheduling]";
+        assert!(example.contains("[openai]") && example.contains(line));
+        let without = example.replace("[openai]", "").replace(line, "\n\n[scheduling]");
+        let config: ServerConfig = toml::from_str(&without).unwrap();
+        assert!(config.openai.enabled);
+        let disabled = example.replace(line, "\nenabled = false\n\n[scheduling]");
+        let config: ServerConfig = toml::from_str(&disabled).unwrap();
+        assert!(!config.openai.enabled);
     }
 
     #[test]

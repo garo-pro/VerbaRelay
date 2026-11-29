@@ -52,6 +52,12 @@ allowed = ["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"]
 # these fields are ignored and the response carries a notice.
 allow_peer_selection = false
 
+[openai]
+# Also serve OpenAI compatible endpoints (POST /v1/audio/transcriptions,
+# POST /v1/audio/translations, GET /v1/models) so OpenAI SDKs and tools can use
+# this server as their base URL. They use the same API tokens and limits.
+enabled = true
+
 [scheduling]
 # Seconds a peer has to answer a job offer before the next peer is asked.
 offer_timeout_secs = 5
