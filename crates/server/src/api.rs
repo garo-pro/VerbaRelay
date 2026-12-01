@@ -17,6 +17,8 @@
 //!
 //! The peer fields only work with `[api] allow_peer_selection = true`. A peer whose
 //! name contains a comma can only be selected with `peer` by its id.
+//!
+//! The OpenAI-compatible endpoints in [`crate::openai`] reuse everything here.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -67,7 +69,7 @@ pub async fn status(State(app): State<SharedState>, headers: HeaderMap) -> Resul
     })))
 }
 
-fn authenticate(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
+pub(crate) fn authenticate(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     let token = auth::bearer(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
         .ok_or_else(ApiError::unauthorized)?;
     app.db
@@ -113,17 +115,19 @@ impl Drop for ActiveJobGuard {
 }
 
 #[derive(Default)]
-struct RequestFields {
-    file: Option<(Vec<u8>, Option<String>)>,
-    model: Option<String>,
-    language: Option<String>,
-    translate: bool,
-    format: Option<String>,
-    stream: bool,
-    split: Option<bool>,
-    peer: Vec<String>,
-    peer_mode: Option<String>,
-    exclude_peer: Vec<String>,
+pub(crate) struct RequestFields {
+    pub file: Option<(Vec<u8>, Option<String>)>,
+    pub model: Option<String>,
+    pub language: Option<String>,
+    pub translate: bool,
+    pub format: Option<String>,
+    /// The OpenAI name of `format`, read only by the OpenAI-compatible endpoints.
+    pub response_format: Option<String>,
+    pub stream: bool,
+    pub split: Option<bool>,
+    pub peer: Vec<String>,
+    pub peer_mode: Option<String>,
+    pub exclude_peer: Vec<String>,
 }
 
 fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
@@ -177,7 +181,7 @@ fn parse_bool(value: &str) -> Result<bool, ApiError> {
     }
 }
 
-async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError> {
+pub(crate) async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError> {
     let mut fields = RequestFields::default();
     while let Some(field) = multipart
         .next_field()
@@ -197,6 +201,7 @@ async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError
             "language" if !value.trim().is_empty() => fields.language = Some(value.trim().to_ascii_lowercase()),
             "translate" => fields.translate = parse_bool(&value)?,
             "format" => fields.format = Some(value),
+            "response_format" => fields.response_format = Some(value),
             "stream" => fields.stream = parse_bool(&value)?,
             "split" => fields.split = Some(parse_bool(&value)?),
             "peer" => fields.peer.extend(split_list(&value)),
@@ -253,21 +258,68 @@ fn validate_language(language: Option<String>) -> Result<Option<String>, ApiErro
     }
 }
 
+/// A request that passed authentication, the rate limit and the active job limit.
+pub(crate) struct Admission {
+    token_id: Uuid,
+    guard: ActiveJobGuard,
+    started: Instant,
+    created_at: i64,
+}
+
+/// Authenticates the caller and reserves one of its job slots.
+pub(crate) fn admit(app: &SharedState, headers: &HeaderMap) -> Result<Admission, ApiError> {
+    let started = Instant::now();
+    let created_at = crate::db::now();
+    let token_id = authenticate(app, headers)?;
+    if let Err(wait) = app.api_limiter.check(&token_id) {
+        return Err(ApiError::too_many("rate limit exceeded", wait));
+    }
+    let guard = ActiveJobGuard::acquire(app, token_id)?;
+    Ok(Admission {
+        token_id,
+        guard,
+        started,
+        created_at,
+    })
+}
+
 /// `POST /api/v1/transcriptions`
 pub async fn transcribe(
     State(app): State<SharedState>,
     headers: HeaderMap,
     multipart: Multipart,
 ) -> Result<Response, ApiError> {
-    let started = Instant::now();
-    let created_at = crate::db::now();
-    let token_id = authenticate(&app, &headers)?;
-    if let Err(wait) = app.api_limiter.check(&token_id) {
-        return Err(ApiError::too_many("rate limit exceeded", wait));
+    let admission = admit(&app, &headers)?;
+    let fields = read_fields(multipart).await?;
+    let format = match fields.format.as_deref() {
+        None => OutputFormat::Json,
+        Some(f) => {
+            OutputFormat::parse(f).ok_or_else(|| ApiError::bad_request("format must be json, text, srt or vtt"))?
+        }
+    };
+    let stream = fields.stream;
+    let (context, handle) = start_job(app, admission, fields).await?;
+    if stream {
+        return Ok(stream_response(context, handle, Dialect::Native).into_response());
     }
-    let guard = ActiveJobGuard::acquire(&app, token_id)?;
+    let transcript = wait_for(context, handle).await?;
+    let mut response = (
+        [(header::CONTENT_TYPE, format.content_type())],
+        transcript.render(format),
+    )
+        .into_response();
+    if format != OutputFormat::Json {
+        add_notice_headers(&mut response, &transcript.notices);
+    }
+    Ok(response)
+}
 
-    let mut fields = read_fields(multipart).await?;
+/// Validates the request, decodes the audio and queues the job.
+pub(crate) async fn start_job(
+    app: SharedState,
+    admission: Admission,
+    mut fields: RequestFields,
+) -> Result<(JobContext, JobHandle), ApiError> {
     let (peers, peer_notices) = resolve_peers(
         app.config.api.allow_peer_selection,
         std::mem::take(&mut fields.peer),
@@ -277,12 +329,6 @@ pub async fn transcribe(
     let (data, file_name) = fields
         .file
         .ok_or_else(|| ApiError::bad_request("the 'file' field is required"))?;
-    let format = match fields.format.as_deref() {
-        None => OutputFormat::Json,
-        Some(f) => {
-            OutputFormat::parse(f).ok_or_else(|| ApiError::bad_request("format must be json, text, srt or vtt"))?
-        }
-    };
     let language = validate_language(fields.language)?;
     let (model, mut notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
     notices.extend(peer_notices);
@@ -309,7 +355,7 @@ pub async fn transcribe(
     let job = handle.job.clone();
     info!(
         job = %job.id,
-        token = %token_id,
+        token = %admission.token_id,
         duration_s = duration_ms / 1000,
         parts = job.parts.len(),
         model = model.as_ref().map_or("peer default", |m| m.name.as_str()),
@@ -319,26 +365,32 @@ pub async fn transcribe(
 
     let context = JobContext {
         app,
-        token_id,
-        created_at,
-        started,
+        token_id: admission.token_id,
+        created_at: admission.created_at,
+        started: admission.started,
         notices,
         override_rejected,
-        guard,
+        guard: admission.guard,
     };
-    if fields.stream {
-        Ok(stream_response(context, handle).into_response())
-    } else {
-        wait_response(context, handle, format).await
+    Ok((context, handle))
+}
+
+/// Adds notices as `X-VerbaRelay-Notice` headers, for formats that have no place for them.
+pub(crate) fn add_notice_headers(response: &mut Response, notices: &[String]) {
+    for notice in notices {
+        if let Ok(value) = HeaderValue::from_str(notice) {
+            response.headers_mut().append("x-verbarelay-notice", value);
+        }
     }
 }
 
-struct JobContext {
+pub(crate) struct JobContext {
     app: SharedState,
     token_id: Uuid,
     created_at: i64,
     started: Instant,
-    notices: Vec<String>,
+    /// Shown to the caller; endpoints may add their own before waiting.
+    pub notices: Vec<String>,
     override_rejected: bool,
     guard: ActiveJobGuard,
 }
@@ -396,7 +448,8 @@ fn assemble(job: &Job, results: Vec<TranscriptResult>, notices: Vec<String>) -> 
     )
 }
 
-async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFormat) -> Result<Response, ApiError> {
+/// Waits for the job and records it. Cancels the job if the caller goes away.
+pub(crate) async fn wait_for(context: JobContext, handle: JobHandle) -> Result<FinalTranscript, ApiError> {
     let JobHandle { job, outcome, .. } = handle;
     // If the caller disconnects, this future is dropped and the job is cancelled.
     let cancel_on_drop = job.cancel.clone().drop_guard();
@@ -407,30 +460,26 @@ async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFor
     let transcript = outcome.map(|results| assemble(&job, results, context.notices.clone()));
     context.finish(&job, &transcript);
     drop(context.guard);
+    transcript.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e))
+}
 
-    let transcript = transcript.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e))?;
-    let mut response = (
-        [(header::CONTENT_TYPE, format.content_type())],
-        transcript.render(format),
-    )
-        .into_response();
-    if format != OutputFormat::Json {
-        for notice in &transcript.notices {
-            if let Ok(value) = HeaderValue::from_str(notice) {
-                response.headers_mut().append("x-verbarelay-notice", value);
-            }
-        }
-    }
-    Ok(response)
+/// The event format of a streamed response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    /// Named events: queued, notice, assigned, segment, done, error.
+    Native,
+    /// OpenAI's `transcript.text.delta` and `transcript.text.done`.
+    OpenAi,
 }
 
 fn sse_event(name: &str, data: serde_json::Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
-fn stream_response(
+pub(crate) fn stream_response(
     context: JobContext,
     handle: JobHandle,
+    dialect: Dialect,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Event>(64);
     let JobHandle {
@@ -444,23 +493,31 @@ fn stream_response(
             let tx = tx.clone();
             async move { tx.send(event).await.is_ok() }
         };
-        let queued = json!({
-            "job_id": job.id,
-            "duration_ms": job.audio_ms,
-            "parts": job.parts.len(),
-            "notices": context.notices,
-        });
-        let mut alive = send(sse_event("queued", queued)).await;
-        for notice in &context.notices {
-            alive &= send(sse_event("notice", json!({ "message": notice }))).await;
+        let mut alive = true;
+        if dialect == Dialect::Native {
+            let queued = json!({
+                "job_id": job.id,
+                "duration_ms": job.audio_ms,
+                "parts": job.parts.len(),
+                "notices": context.notices,
+            });
+            alive = send(sse_event("queued", queued)).await;
+            for notice in &context.notices {
+                alive &= send(sse_event("notice", json!({ "message": notice }))).await;
+            }
         }
 
-        let forward = |event: JobEvent| match event {
-            JobEvent::Assigned { part, peer } => sse_event("assigned", json!({ "part": part, "peer": peer })),
-            JobEvent::Segment { part, segment } => sse_event(
+        let mut deltas = crate::openai::Deltas::default();
+        let mut forward = |event: JobEvent| match (dialect, event) {
+            (Dialect::Native, JobEvent::Assigned { part, peer }) => {
+                Some(sse_event("assigned", json!({ "part": part, "peer": peer })))
+            }
+            (Dialect::Native, JobEvent::Segment { part, segment }) => Some(sse_event(
                 "segment",
                 json!({ "part": part, "start_ms": segment.start_ms, "end_ms": segment.end_ms, "text": segment.text }),
-            ),
+            )),
+            (Dialect::OpenAi, JobEvent::Segment { segment, .. }) => deltas.event(&segment),
+            (Dialect::OpenAi, JobEvent::Assigned { .. }) => None,
         };
 
         let result = loop {
@@ -468,7 +525,11 @@ fn stream_response(
                 break Err("the client disconnected".to_string());
             }
             tokio::select! {
-                Some(event) = events.recv() => alive = send(forward(event)).await,
+                Some(event) = events.recv() => {
+                    if let Some(event) = forward(event) {
+                        alive = send(event).await;
+                    }
+                }
                 result = &mut outcome => break result.unwrap_or_else(|_| Err("the job was cancelled".to_string())),
                 () = tx.closed() => alive = false,
             }
@@ -478,15 +539,20 @@ fn stream_response(
         }
         // Segments that arrived together with the final result.
         while let Ok(event) = events.try_recv() {
-            send(forward(event)).await;
+            if let Some(event) = forward(event) {
+                send(event).await;
+            }
         }
 
         let transcript = result.map(|results| assemble(&job, results, context.notices.clone()));
         context.finish(&job, &transcript);
-        match &transcript {
-            Ok(t) => send(sse_event("done", serde_json::to_value(t).unwrap_or_default())).await,
-            Err(e) => send(sse_event("error", json!({ "error": e }))).await,
+        let last = match (dialect, &transcript) {
+            (Dialect::Native, Ok(t)) => sse_event("done", serde_json::to_value(t).unwrap_or_default()),
+            (Dialect::Native, Err(e)) => sse_event("error", json!({ "error": e })),
+            (Dialect::OpenAi, Ok(t)) => crate::openai::done_event(t),
+            (Dialect::OpenAi, Err(e)) => crate::openai::error_event(e),
         };
+        send(last).await;
         drop(context.guard);
     });
 

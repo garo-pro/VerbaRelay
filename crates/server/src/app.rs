@@ -18,7 +18,7 @@ use crate::config::ServerConfig;
 use crate::db::Db;
 use crate::rate_limit::RateLimiter;
 use crate::scheduler::Scheduler;
-use crate::{api, peers};
+use crate::{api, openai, peers};
 
 /// Everything the request handlers need.
 pub struct AppState {
@@ -70,6 +70,16 @@ pub fn router(state: SharedState) -> axum::Router {
             "/api/v1/transcriptions",
             post(api::transcribe).layer(DefaultBodyLimit::max(max_body)),
         )
+        // OpenAI-compatible endpoints (base URL `/v1`).
+        .route(
+            "/v1/audio/transcriptions",
+            post(openai::transcriptions).layer(DefaultBodyLimit::max(max_body)),
+        )
+        .route(
+            "/v1/audio/translations",
+            post(openai::translations).layer(DefaultBodyLimit::max(max_body)),
+        )
+        .route("/v1/models", get(openai::models))
         .route(PEER_ENROLL_PATH, post(peers::enroll))
         .route(PEER_CONNECT_PATH, get(peers::connect))
         .layer(TraceLayer::new_for_http())

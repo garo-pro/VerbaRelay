@@ -172,6 +172,28 @@ With `stream=true` the response is an event stream: `queued`, `notice`, `assigne
 
 Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
 
+### OpenAI-compatible endpoints
+
+Tools built for OpenAI's Whisper API (dictation apps, Open WebUI, Home Assistant integrations, the OpenAI SDKs, ...) can use VerbaRelay directly: set the base URL to `https://transcribe.example.com:8443/v1` and use an API token as the API key. Tokens, rate limits, the model policy and scheduling are the same as above.
+
+| Endpoint | Notes |
+|---|---|
+| `POST /v1/audio/transcriptions` | `file`, `model`, `language`, `response_format` (`json`, `text`, `srt`, `vtt`, `verbose_json`), `stream` |
+| `POST /v1/audio/translations` | The same, translated into English |
+| `GET /v1/models` | `whisper-1` and the models a request may pick |
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+     -F file=@memo.m4a -F model=whisper-1 \
+     https://transcribe.example.com:8443/v1/audio/transcriptions
+# {"text":"...","usage":{"type":"duration","seconds":42}}
+```
+
+* `model`: `whisper-1` and names this server does not know (such as `gpt-4o-transcribe`) use the default model. Server model names, also with a `whisper-` prefix (`whisper-large-v3-turbo`), follow the model policy.
+* `stream=true` answers with OpenAI's `transcript.text.delta` and `transcript.text.done` events. Streamed recordings are not split across peers, so the text arrives in order.
+* `prompt`, `temperature` and `timestamp_granularities[]` are accepted and ignored. `verbose_json` has segment timestamps but no word timestamps or token details, and its `language` is a code (`en`), not a name.
+* The VerbaRelay fields `split`, `peer`, `peer_mode` and `exclude_peer` work here too. Notices come back as `X-VerbaRelay-Notice` headers, and errors use OpenAI's shape: `{"error": {"message": "...", "type": "...", "param": null, "code": ...}}`.
+
 ### `GET /api/v1/status`
 
 Connected peers with backend, score and state, plus the model policy.

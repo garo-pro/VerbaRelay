@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod formats;
 mod logging;
+mod openai;
 mod peers;
 mod rate_limit;
 mod scheduler;

@@ -1059,13 +1059,13 @@ enum ItemFailure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use verbarelay_protocol::crypto::PeerKeypair;
     use verbarelay_protocol::frames::bytes_to_pcm;
     use verbarelay_protocol::messages::Backend;
 
-    fn test_config() -> Arc<ServerConfig> {
+    pub(crate) fn test_config() -> Arc<ServerConfig> {
         let mut config: ServerConfig = toml::from_str(crate::config::EXAMPLE_CONFIG).unwrap();
         config.models.default = "tiny".into();
         config.scheduling.offer_timeout_secs = 1;
@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     /// A fake peer that answers offers and returns the number of samples it received as text.
-    fn spawn_fake_peer(
+    pub(crate) fn spawn_fake_peer(
         scheduler: &Arc<Scheduler>,
         score: f64,
         accept: bool,
