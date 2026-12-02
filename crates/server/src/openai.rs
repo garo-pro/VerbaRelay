@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
+use verbarelay_protocol::transcript::Segment;
 
 use crate::api::{self, JobContext, Submission};
 use crate::app::{ApiError, SharedState};
@@ -259,6 +260,40 @@ fn data_event(data: Value) -> Event {
     Event::default().data(data.to_string())
 }
 
+/// Turns live segments into `transcript.text.delta` texts that add up to the final text.
+#[derive(Debug, Default)]
+struct Deltas {
+    started: bool,
+    sent_until_ms: u64,
+}
+
+impl Deltas {
+    fn text(&mut self, segment: &Segment) -> Option<String> {
+        let text = segment.text.trim();
+        // A part that fails and is retried on another peer starts over from its beginning;
+        // skip what was already sent. Streamed jobs are a single part, so times only grow.
+        if text.is_empty() || segment.start_ms < self.sent_until_ms {
+            return None;
+        }
+        // Segment texts are joined with single spaces, like the final text.
+        let delta = if std::mem::replace(&mut self.started, true) {
+            format!(" {text}")
+        } else {
+            text.to_string()
+        };
+        self.sent_until_ms = segment.end_ms;
+        Some(delta)
+    }
+
+    fn event(&mut self, event: JobEvent) -> Option<Event> {
+        let JobEvent::Segment { segment, .. } = event else {
+            return None;
+        };
+        self.text(&segment)
+            .map(|delta| data_event(json!({ "type": "transcript.text.delta", "delta": delta })))
+    }
+}
+
 /// OpenAI's transcript stream: `transcript.text.delta` events, then `transcript.text.done`.
 fn stream_response(
     context: JobContext,
@@ -276,20 +311,7 @@ fn stream_response(
             let tx = tx.clone();
             async move { tx.send(event).await.is_ok() }
         };
-        let delta = |event: JobEvent, first: &mut bool| match event {
-            JobEvent::Segment { segment, .. } if !segment.text.trim().is_empty() => {
-                // Segment texts are joined with single spaces, like the final text.
-                let text = segment.text.trim();
-                let delta = if std::mem::take(first) {
-                    text.to_string()
-                } else {
-                    format!(" {text}")
-                };
-                Some(data_event(json!({ "type": "transcript.text.delta", "delta": delta })))
-            }
-            _ => None,
-        };
-        let mut first = true;
+        let mut deltas = Deltas::default();
         let mut alive = true;
         let result = loop {
             if !alive {
@@ -297,7 +319,7 @@ fn stream_response(
             }
             tokio::select! {
                 Some(event) = events.recv() => {
-                    if let Some(event) = delta(event, &mut first) {
+                    if let Some(event) = deltas.event(event) {
                         alive = send(event).await;
                     }
                 }
@@ -309,7 +331,7 @@ fn stream_response(
             job.cancel.cancel();
         }
         while let Ok(event) = events.try_recv() {
-            if let Some(event) = delta(event, &mut first) {
+            if let Some(event) = deltas.event(event) {
                 send(event).await;
             }
         }
@@ -452,7 +474,6 @@ fn language_name(code: &str) -> String {
 mod tests {
     use axum::body::to_bytes;
     use uuid::Uuid;
-    use verbarelay_protocol::transcript::Segment;
 
     use super::*;
 
@@ -479,6 +500,16 @@ mod tests {
 
     async fn body(response: Response) -> String {
         String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn deltas_add_up_to_the_text_and_skip_a_retry() {
+        let t = transcript();
+        let mut deltas = Deltas::default();
+        let mut text: String = t.segments[..2].iter().filter_map(|s| deltas.text(s)).collect();
+        // The peer fails after two segments; another peer starts the part over.
+        text.extend(t.segments.iter().filter_map(|s| deltas.text(s)));
+        assert_eq!(text, t.text);
     }
 
     #[test]
