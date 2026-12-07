@@ -16,6 +16,7 @@ engine/build/
 peer.key
 *.pem
 *.minisign
+*.minisig2
 !*.pub.minisign
 
 # Models and logs

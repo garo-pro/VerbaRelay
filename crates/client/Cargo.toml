@@ -35,6 +35,7 @@ semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+slh-dsa = "0.2"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 thiserror.workspace = true
 tokio.workspace = true

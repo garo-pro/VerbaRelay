@@ -4,7 +4,8 @@
 //! * `VERBARELAY_COMMIT`: commit hash of this build (CI sets it; falls back to GITHUB_SHA).
 //! * `VERBARELAY_CHANNEL`: "stable" or "dev".
 //! * `VERBARELAY_UPDATE_REPO`: GitHub "owner/repo" that publishes releases.
-//! * `VERBARELAY_UPDATE_PUBKEY`: minisign public key (base64) that signs releases.
+//! * `VERBARELAY_UPDATE_PUBKEY`: minisign public key (base64) that signs releases:
+//!   an SLH-DSA key (minisign 2) or an Ed25519 key.
 //!
 //! Without a repository and a public key, automatic updates are disabled.
 //!

@@ -3,13 +3,20 @@ name: Release
 # Stable releases: push a tag "vX.Y.Z" that matches the workspace version.
 # Development builds: every push to main replaces the rolling "dev" pre-release.
 #
-# Required repository settings:
-#   secret   MINISIGN_SECRET_KEY  content of a minisign secret key file
-#                                 (`minisign -G -p release.pub -s release.key`)
-#   secret   MINISIGN_PASSWORD    password of that key; leave unset for a key
-#                                 created without one (`minisign -G -W`)
-#   variable MINISIGN_PUBLIC_KEY  the base64 public key (second line of release.pub)
-# Clients verify every update and the CUDA package with this public key.
+# Signing (minisign 2, https://github.com/jedisct1/minisign):
+#   secret   MINISIGN2_SECRET_KEY  content of an SLH-DSA secret key file
+#                                  (`minisign -G -p minisign2.pub -s minisign2.key`)
+#   secret   MINISIGN2_PASSWORD    password of that key; leave unset for a key
+#                                  created without one (`minisign -G -W`)
+#   variable MINISIGN2_PUBLIC_KEY  the base64 public key (second line of minisign2.pub)
+# Builds embed MINISIGN2_PUBLIC_KEY and check `<asset>.minisig2` signatures.
+#
+# Legacy Ed25519 key, for clients built before the switch to minisign 2:
+#   secret   MINISIGN_SECRET_KEY, MINISIGN_PASSWORD, variable MINISIGN_PUBLIC_KEY
+# While MINISIGN_SECRET_KEY is set, every asset also gets an `<asset>.minisig`,
+# so those clients can still update to a build with the new key. Without
+# MINISIGN2_PUBLIC_KEY, builds embed MINISIGN_PUBLIC_KEY instead.
+# Clients verify every update and the CUDA package with the embedded key.
 
 on:
   push:
@@ -27,7 +34,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   VERBARELAY_UPDATE_REPO: ${{ github.repository }}
-  VERBARELAY_UPDATE_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+  VERBARELAY_UPDATE_PUBKEY: ${{ vars.MINISIGN2_PUBLIC_KEY || vars.MINISIGN_PUBLIC_KEY }}
+  MINISIGN_VERSION: 2.0.0
+  # SHA-256 of minisign-$MINISIGN_VERSION-linux.tar.gz, whose .minisig2 was checked
+  # against the SLH-DSA key in the minisign 2.0.0 release notes.
+  MINISIGN_SHA256: 4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f
   VERBARELAY_COMMIT: ${{ github.sha }}
   VULKAN_VERSION: 1.4.313.2
 
@@ -284,7 +295,7 @@ jobs:
     name: Sign and publish
     needs: [meta, client-windows, client-linux, client-linux-arm, client-macos, server-linux]
     # Skipped until the signing key is configured (see the header of this file).
-    if: vars.MINISIGN_PUBLIC_KEY != ''
+    if: vars.MINISIGN2_PUBLIC_KEY != '' || vars.MINISIGN_PUBLIC_KEY != ''
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -297,22 +308,45 @@ jobs:
           merge-multiple: true
       - name: Sign
         env:
+          MINISIGN2_SECRET_KEY: ${{ secrets.MINISIGN2_SECRET_KEY }}
+          MINISIGN2_PASSWORD: ${{ secrets.MINISIGN2_PASSWORD }}
+          MINISIGN2_PUBLIC_KEY: ${{ vars.MINISIGN2_PUBLIC_KEY }}
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
-          if [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "::error::the MINISIGN_SECRET_KEY secret is missing"
+          if [ -n "$MINISIGN2_PUBLIC_KEY" ] && [ -z "$MINISIGN2_SECRET_KEY" ]; then
+            echo "::error::the MINISIGN2_SECRET_KEY secret is missing"
             exit 1
           fi
-          sudo apt-get update && sudo apt-get install -y minisign
+          if [ -z "$MINISIGN2_SECRET_KEY" ] && [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::no signing key: set the MINISIGN2_SECRET_KEY secret"
+            exit 1
+          fi
+          tarball="minisign-$MINISIGN_VERSION-linux.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/jedisct1/minisign/releases/download/$MINISIGN_VERSION/$tarball"
+          echo "$MINISIGN_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" minisign-linux/x86_64/minisign
+          minisign="$RUNNER_TEMP/minisign-linux/x86_64/minisign"
+          "$minisign" -v
           umask 077
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
-          for file in artifacts/*.zip artifacts/*.tar.gz; do
-            # minisign reads the password from stdin when it is not a terminal.
-            printf '%s\n' "$MINISIGN_PASSWORD" |
-              minisign -S -s "$RUNNER_TEMP/release.key" -m "$file" -t "VerbaRelay $LABEL $(basename "$file")"
-          done
-          rm -f "$RUNNER_TEMP/release.key"
+          # sign KEY PASSWORD: signs every asset; minisign picks .minisig2 for an
+          # SLH-DSA key and .minisig for an Ed25519 key.
+          sign() {
+            printf '%s\n' "$1" > "$RUNNER_TEMP/release.key"
+            for file in artifacts/*.zip artifacts/*.tar.gz; do
+              # minisign reads the password from stdin when it is not a terminal.
+              printf '%s\n' "$2" |
+                "$minisign" -S -s "$RUNNER_TEMP/release.key" -m "$file" -t "VerbaRelay $LABEL $(basename "$file")"
+            done
+            rm -f "$RUNNER_TEMP/release.key"
+          }
+          if [ -n "$MINISIGN2_SECRET_KEY" ]; then
+            sign "$MINISIGN2_SECRET_KEY" "$MINISIGN2_PASSWORD"
+          fi
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+            sign "$MINISIGN_SECRET_KEY" "$MINISIGN_PASSWORD"
+          fi
           ls -l artifacts
       - name: Stable release
         if: needs.meta.outputs.channel == 'stable'

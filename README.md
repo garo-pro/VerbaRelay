@@ -37,7 +37,7 @@ One client executable supports CUDA, Vulkan and the CPU. The compute backends ar
 | Peers | Personal tokens, stored on the server only as SHA-256 hashes. Tokens of peers that have not connected for 14 days are removed automatically. Peers can be revoked at any time. |
 | API callers | Separate API tokens (hashed), optional expiry, per-token rate limits and a limit of concurrent jobs. |
 | Master password | Can be stored as an Argon2id hash; enrollment attempts are rate-limited per address. |
-| Updates | Every update and the CUDA package is verified with a minisign signature before use. |
+| Updates | Every update and the CUDA package is verified with a minisign 2 (SLH-DSA) signature before use. |
 | Logs | Tokens are redacted; audio and transcript text are never logged. |
 
 Note: the server necessarily sees the audio it receives from API callers. It keeps it in memory only as long as a job runs.
@@ -220,7 +220,7 @@ Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] di
 
 ## Updates
 
-The client updates itself without any user interaction: it checks GitHub releases on the configured interval, downloads in the background without a progress bar, verifies the minisign signature, waits until no job is running, swaps the files and restarts. Stable builds follow version tags; with "development builds" enabled the client follows the rolling `dev` release instead. If the CUDA package is installed, it is updated together with the client.
+The client updates itself without any user interaction: it checks GitHub releases on the configured interval, downloads in the background without a progress bar, verifies the minisign 2 signature, waits until no job is running, swaps the files and restarts. Stable builds follow version tags; with "development builds" enabled the client follows the rolling `dev` release instead. If the CUDA package is installed, it is updated together with the client.
 
 ## Building from source
 
@@ -248,8 +248,9 @@ Local builds have automatic updates disabled; they are enabled by setting `VERBA
 
 ## Releasing
 
-1. Create a minisign key pair: `minisign -G -s release.key -p release.pub`.
-2. Repository secret `MINISIGN_SECRET_KEY`: contents of `release.key`. Repository secret `MINISIGN_PASSWORD`: its password (omit for a key created with `-W`). Repository variable `MINISIGN_PUBLIC_KEY`: the second line of `release.pub`.
+1. Create a [minisign 2](https://github.com/jedisct1/minisign) key pair (post-quantum SLH-DSA): `minisign -G -s minisign2.key -p minisign2.pub`.
+2. Repository secret `MINISIGN2_SECRET_KEY`: contents of `minisign2.key`. Repository secret `MINISIGN2_PASSWORD`: its password (omit for a key created with `-W`). Repository variable `MINISIGN2_PUBLIC_KEY`: the second line of `minisign2.pub`.
+   The older Ed25519 settings (`MINISIGN_SECRET_KEY`, `MINISIGN_PASSWORD`, `MINISIGN_PUBLIC_KEY`) are optional: while the secret is set, assets are signed with both keys, so clients built with the Ed25519 key can still update to a build with the new key.
 3. Bump `version` in `Cargo.toml`, then tag: `git tag v0.2.0 && git push --tags`.
 
 Every push to `main` publishes a development build. Release assets:
@@ -262,7 +263,8 @@ Every push to `main` publishes a development build. Release assets:
 | `verbarelay-client-<v>-macos-arm64.zip` | Client, engine, Metal and CPU backends for Apple Silicon |
 | `verbarelay-cuda-<v>-<os>-x86_64.zip` | CUDA backend with CUDA runtime and cuBLAS |
 | `verbarelay-server-<v>-linux-x86_64.tar.gz` | Server, example configuration, systemd unit |
-| `*.minisig` | Signatures |
+| `*.minisig2` | minisign 2 (SLH-DSA) signatures |
+| `*.minisig` | Ed25519 signatures, while the legacy key is configured |
 
 ## Repository layout
 
