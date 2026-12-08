@@ -172,6 +172,22 @@ With `stream=true` the response is an event stream: `queued`, `notice`, `assigne
 
 Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
 
+**Jobs that outlive the connection.** Normally a job stops when the caller disconnects. Send a `VerbaRelay-Job-Id` header with a UUID of your choosing and the job is kept instead: it runs to the end without anyone listening, and its result stays available for an hour after it ends. This is for phones, which hand the upload to their background transfer service and may lock the screen or leave the app before the transcript is done. Without `stream=true` the upload is answered right away with status 202 and the job's state; with `stream=true` it gets the event stream as usual. Sending the same id again (a retried upload) never starts a second job; another token can't use the id (409).
+
+### `GET /api/v1/transcriptions/{id}`
+
+The state of a kept job: `{"id": ..., "status": "queued" | "running" | "done" | "failed"}`, plus `transcript` (the JSON above) when done or `error` when failed. 404 for an unknown id.
+
+With `?wait=true` the answer comes once the job has ended. Until then the server sends a space every 15 seconds (white space before JSON is allowed), so proxies and background transfer services keep the connection open. It also waits for a job whose upload hasn't arrived yet, at most an hour, and then answers `"status": "unknown"`. A phone can therefore start the upload and the wait at the same time.
+
+### `DELETE /api/v1/transcriptions/{id}`
+
+Stops a kept job (204), since disconnecting doesn't. A job that has already ended answers 200 with its state.
+
+### `GET /api/v1/transcriptions/{id}/events`
+
+The event stream of a kept job, as with `stream=true`: everything from the beginning, then live, until `done` or `error`. Also waits for the upload to arrive. Disconnecting stops nothing.
+
 ### OpenAI compatible endpoints
 
 With `[openai] enabled = true` (the default) the server also speaks OpenAI's audio API, so OpenAI SDKs and tools that let you set a base URL can use it directly. Set `[openai] enabled = false` to turn these routes off; they then answer 404.

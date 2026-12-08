@@ -17,17 +17,22 @@
 //!
 //! The peer fields only work with `[api] allow_peer_selection = true`. A peer whose
 //! name contains a comma can only be selected with `peer` by its id.
+//!
+//! A `VerbaRelay-Job-Id: <uuid>` header keeps the job when the caller disconnects; see
+//! [`crate::kept`] for that and for `GET /api/v1/transcriptions/{id}` and `.../events`.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Json;
-use axum::extract::{Multipart, State};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -41,6 +46,7 @@ use crate::audio;
 use crate::auth;
 use crate::db::JobRecord;
 use crate::formats::{FinalTranscript, OutputFormat};
+use crate::kept::{self, KeptJob};
 use crate::scheduler::{Job, JobEvent, JobHandle, PeerFilter};
 
 /// `GET /api/v1/health`: liveness probe without details.
@@ -255,12 +261,18 @@ pub(crate) fn validate_language(language: Option<String>) -> Result<Option<Strin
 
 /// Checks the API token, its rate limit and its limit of active jobs.
 pub(crate) fn admit(app: &SharedState, headers: &HeaderMap) -> Result<(Uuid, ActiveJobGuard), ApiError> {
+    let token_id = authorize(app, headers)?;
+    let guard = ActiveJobGuard::acquire(app, token_id)?;
+    Ok((token_id, guard))
+}
+
+/// Checks the API token and its rate limit.
+fn authorize(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     let token_id = authenticate(app, headers)?;
     if let Err(wait) = app.api_limiter.check(&token_id) {
         return Err(ApiError::too_many("rate limit exceeded", wait));
     }
-    let guard = ActiveJobGuard::acquire(app, token_id)?;
-    Ok((token_id, guard))
+    Ok(token_id)
 }
 
 /// A validated request, ready to be decoded and queued.
@@ -347,7 +359,13 @@ pub async fn transcribe(
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let created_at = crate::db::now();
-    let (token_id, guard) = admit(&app, &headers)?;
+    let key = kept::job_id(&headers)?;
+    // A kept job takes its slot only once it is known to be new: a retried upload must
+    // not be refused for the slot its own first attempt holds.
+    let (token_id, guard) = match key {
+        None => admit(&app, &headers).map(|(token_id, guard)| (token_id, Some(guard)))?,
+        Some(_) => (authorize(&app, &headers)?, None),
+    };
 
     let mut fields = read_fields(multipart).await?;
     let (peers, peer_notices) = resolve_peers(
@@ -369,6 +387,24 @@ pub async fn transcribe(
     let (model, mut notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
     notices.extend(peer_notices);
 
+    if let Some(key) = key
+        && let Some(existing) = app.kept.find_own(token_id, key)?
+    {
+        return Ok(kept_answer(existing, fields.stream));
+    }
+    let guard = match guard {
+        Some(guard) => guard,
+        None => ActiveJobGuard::acquire(&app, token_id)?,
+    };
+    let kept_job = match key {
+        None => None,
+        Some(key) => match app.kept.register(token_id, key)? {
+            (job, true) => Some(job),
+            // Another upload with this id got there first.
+            (job, false) => return Ok(kept_answer(job, fields.stream)),
+        },
+    };
+
     let submission = Submission {
         data,
         file_name,
@@ -380,7 +416,25 @@ pub async fn transcribe(
         notices,
         override_rejected,
     };
-    let (context, handle) = submit(app, token_id, guard, started, created_at, submission).await?;
+    let submitted = submit(app, token_id, guard, started, created_at, submission).await;
+    let (context, handle) = match (submitted, kept_job) {
+        (Ok(submitted), None) => submitted,
+        (Ok((context, handle)), Some(job)) => {
+            if job.has_ended() {
+                // Stopped while its audio was being decoded.
+                handle.job.fail(kept::STOPPED.to_string());
+            }
+            keep(context, handle, job.clone());
+            return Ok(kept_answer(job, fields.stream));
+        }
+        (Err(e), job) => {
+            // A retry of an unreadable file gets the same answer.
+            if let Some(job) = job {
+                job.end(Err(e.message.clone()));
+            }
+            return Err(e);
+        }
+    };
     if fields.stream {
         Ok(stream_response(context, handle).into_response())
     } else {
@@ -493,8 +547,199 @@ async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFor
     Ok(response)
 }
 
-fn sse_event(name: &str, data: serde_json::Value) -> Event {
+fn sse_event(name: &str, data: Value) -> Event {
     Event::default().event(name).data(data.to_string())
+}
+
+/// The `queued` event's data.
+fn queued_data(job: &Job, notices: &[String]) -> Value {
+    json!({
+        "job_id": job.id,
+        "duration_ms": job.audio_ms,
+        "parts": job.parts.len(),
+        "notices": notices,
+    })
+}
+
+/// An `assigned` or `segment` event's name and data.
+fn job_event(event: JobEvent) -> (&'static str, Value) {
+    match event {
+        JobEvent::Assigned { part, peer } => ("assigned", json!({ "part": part, "peer": peer })),
+        JobEvent::Segment { part, segment } => (
+            "segment",
+            json!({ "part": part, "start_ms": segment.start_ms, "end_ms": segment.end_ms, "text": segment.text }),
+        ),
+    }
+}
+
+/// Runs a kept job to the end, whoever is listening, and records what it reports.
+fn keep(context: JobContext, handle: JobHandle, kept: Arc<KeptJob>) {
+    tokio::spawn(async move {
+        let JobHandle {
+            job,
+            mut events,
+            mut outcome,
+        } = handle;
+        kept.set_job(job.clone());
+        kept.push("queued", queued_data(&job, &context.notices));
+        for notice in &context.notices {
+            kept.push("notice", json!({ "message": notice }));
+        }
+        let result = loop {
+            tokio::select! {
+                Some(event) = events.recv() => {
+                    let (name, data) = job_event(event);
+                    kept.push(name, data);
+                }
+                result = &mut outcome => break result.unwrap_or_else(|_| Err("the job was cancelled".to_string())),
+            }
+        };
+        while let Ok(event) = events.try_recv() {
+            let (name, data) = job_event(event);
+            kept.push(name, data);
+        }
+        let transcript = result.map(|results| assemble(&job, results, context.notices.clone()));
+        context.finish(&job, &transcript);
+        info!(job = %job.id, kept = %kept.id, "kept job ended");
+        kept.end(transcript);
+        drop(context.guard);
+    });
+}
+
+/// The answer to an upload of a kept job: its event stream with `stream=true`, else its
+/// state right away (202).
+fn kept_answer(job: Arc<KeptJob>, stream: bool) -> Response {
+    if stream {
+        let (tx, rx) = mpsc::channel::<Event>(64);
+        tokio::spawn(follow(job, tx));
+        Sse::new(ReceiverStream::new(rx).map(Ok::<_, Infallible>))
+            .keep_alive(KeepAlive::default())
+            .into_response()
+    } else {
+        (StatusCode::ACCEPTED, Json(job.summary())).into_response()
+    }
+}
+
+/// Sends a kept job's events from the first, then live, until it ends or the caller goes.
+async fn follow(job: Arc<KeptJob>, tx: mpsc::Sender<Event>) {
+    // Subscribed before reading, so an event added in between still wakes this up.
+    let mut changes = job.subscribe();
+    let mut next = 0;
+    loop {
+        let (events, ended) = job.events_from(next);
+        next += events.len();
+        for (name, data) in events {
+            if tx.send(sse_event(name, data)).await.is_err() {
+                return;
+            }
+        }
+        if ended {
+            return;
+        }
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() { return },
+            () = tx.closed() => return,
+        }
+    }
+}
+
+const NO_SUCH_JOB: &str = "there is no job with this id";
+
+#[derive(Deserialize)]
+pub struct JobQuery {
+    wait: Option<String>,
+}
+
+/// `GET /api/v1/transcriptions/{id}`: a kept job's state and, once done, its transcript.
+/// With `wait=true` the answer comes when the job has ended (or after an hour without
+/// the upload arriving: `"status": "unknown"`), preceded by a space every 15 seconds.
+pub async fn job(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<JobQuery>,
+) -> Result<Response, ApiError> {
+    let token_id = authorize(&app, &headers)?;
+    let wait = query.wait.as_deref().map(parse_bool).transpose()?.unwrap_or(false);
+    if !wait {
+        let job = app
+            .kept
+            .find(token_id, id)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_JOB))?;
+        return Ok(Json(job.summary()).into_response());
+    }
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+    tokio::spawn(async move {
+        let ended = async {
+            let job = app
+                .kept
+                .wait_for(token_id, id, Instant::now() + kept::ARRIVAL_WAIT)
+                .await?;
+            job.ended().await;
+            Some(job)
+        };
+        tokio::pin!(ended);
+        // JSON allows white space before the value; it keeps the connection busy.
+        let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(15));
+        let answer = loop {
+            tokio::select! {
+                job = &mut ended => break job.map_or_else(|| json!({ "id": id, "status": "unknown" }), |j| j.summary()),
+                _ = keep_alive.tick() => if tx.send(Ok(Bytes::from_static(b" "))).await.is_err() { return },
+            }
+        };
+        let _ = tx.send(Ok(Bytes::from(format!("{answer}\n")))).await;
+    });
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response())
+}
+
+/// `DELETE /api/v1/transcriptions/{id}`: stops a kept job. 204 when it was stopped, 200
+/// with its state when it had already ended.
+pub async fn stop_job(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let token_id = authorize(&app, &headers)?;
+    let job = app
+        .kept
+        .find(token_id, id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_JOB))?;
+    if job.stop() {
+        info!(kept = %id, "kept job stopped by its caller");
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Ok(Json(job.summary()).into_response())
+    }
+}
+
+/// `GET /api/v1/transcriptions/{id}/events`: a kept job's event stream from the start,
+/// then live. Waits for the upload to arrive, at most an hour.
+pub async fn job_events(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let token_id = authorize(&app, &headers)?;
+    let (tx, rx) = mpsc::channel::<Event>(64);
+    tokio::spawn(async move {
+        let job = tokio::select! {
+            job = app.kept.wait_for(token_id, id, Instant::now() + kept::ARRIVAL_WAIT) => job,
+            () = tx.closed() => return,
+        };
+        match job {
+            Some(job) => follow(job, tx).await,
+            None => {
+                let _ = tx.send(sse_event("error", json!({ "error": NO_SUCH_JOB }))).await;
+            }
+        }
+    });
+    Ok(Sse::new(ReceiverStream::new(rx).map(Ok::<_, Infallible>))
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 fn stream_response(
@@ -513,23 +758,14 @@ fn stream_response(
             let tx = tx.clone();
             async move { tx.send(event).await.is_ok() }
         };
-        let queued = json!({
-            "job_id": job.id,
-            "duration_ms": job.audio_ms,
-            "parts": job.parts.len(),
-            "notices": context.notices,
-        });
-        let mut alive = send(sse_event("queued", queued)).await;
+        let mut alive = send(sse_event("queued", queued_data(&job, &context.notices))).await;
         for notice in &context.notices {
             alive &= send(sse_event("notice", json!({ "message": notice }))).await;
         }
 
-        let forward = |event: JobEvent| match event {
-            JobEvent::Assigned { part, peer } => sse_event("assigned", json!({ "part": part, "peer": peer })),
-            JobEvent::Segment { part, segment } => sse_event(
-                "segment",
-                json!({ "part": part, "start_ms": segment.start_ms, "end_ms": segment.end_ms, "text": segment.text }),
-            ),
+        let forward = |event: JobEvent| {
+            let (name, data) = job_event(event);
+            sse_event(name, data)
         };
 
         let result = loop {
@@ -565,6 +801,209 @@ fn stream_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use std::time::Duration;
+
+    use crate::app::AppState;
+    use crate::config::ServerConfig;
+    use crate::db::Db;
+    use crate::formats::FinalTranscript;
+    use crate::scheduler::Scheduler;
+
+    /// App state with one API token; returns the headers that use it and its id.
+    fn state_with_token(name: &str) -> (SharedState, HeaderMap, Uuid) {
+        let config: ServerConfig = toml::from_str(crate::config::EXAMPLE_CONFIG).unwrap();
+        let config = Arc::new(config);
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let scheduler = Scheduler::new(config.clone(), db.clone());
+        let state = AppState::new(config, db, scheduler);
+        let (headers, id) = add_token(&state, name);
+        (state, headers, id)
+    }
+
+    fn add_token(state: &SharedState, name: &str) -> (HeaderMap, Uuid) {
+        let token = format!("vr_test_{name}");
+        let id = Uuid::new_v4();
+        state
+            .db
+            .insert_api_token(id, name, &auth::hash_token(&token), None)
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        (headers, id)
+    }
+
+    fn query(wait: Option<&str>) -> Query<JobQuery> {
+        Query(JobQuery {
+            wait: wait.map(str::to_string),
+        })
+    }
+
+    fn transcript() -> FinalTranscript {
+        let segment = verbarelay_protocol::transcript::Segment {
+            start_ms: 0,
+            end_ms: 900,
+            text: " Hallo.".into(),
+        };
+        FinalTranscript::new(Uuid::nil(), vec![segment], "de".into(), None, 1000, 1, vec![])
+    }
+
+    async fn text(response: Response) -> String {
+        String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_kept_job_is_found_only_with_its_own_token() {
+        let (app, headers, token_id) = state_with_token("phone");
+        let (other_headers, _) = add_token(&app, "laptop");
+        let id = Uuid::new_v4();
+        let unknown = job(State(app.clone()), headers.clone(), Path(id), query(None)).await;
+        assert_eq!(unknown.unwrap_err().status, StatusCode::NOT_FOUND);
+
+        let (kept, _) = app.kept.register(token_id, id).unwrap();
+        kept.push("queued", json!({}));
+        let response = job(State(app.clone()), headers.clone(), Path(id), query(None))
+            .await
+            .unwrap();
+        let summary: Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(summary["status"], "queued");
+
+        let theirs = job(State(app.clone()), other_headers, Path(id), query(Some("no"))).await;
+        assert_eq!(theirs.unwrap_err().status, StatusCode::NOT_FOUND);
+        let bad = job(State(app), headers, Path(id), query(Some("maybe"))).await;
+        assert_eq!(bad.unwrap_err().status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn waiting_covers_an_upload_still_on_its_way() {
+        let (app, headers, token_id) = state_with_token("phone");
+        let id = Uuid::new_v4();
+        // The result is asked for before the upload has arrived, as a phone does when it
+        // hands both to its background transfer service at once.
+        let response = job(State(app.clone()), headers, Path(id), query(Some("true")))
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body = tokio::spawn(text(response));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (kept, _) = app.kept.register(token_id, id).unwrap();
+        kept.push("assigned", json!({ "part": 0, "peer": "desk" }));
+        kept.end(Ok(transcript()));
+        let body = tokio::time::timeout(Duration::from_secs(5), body)
+            .await
+            .unwrap()
+            .unwrap();
+        // Spaces first (one right away), then the answer.
+        assert!(body.starts_with(' '), "{body:?}");
+        let summary: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(summary["status"], "done");
+        assert_eq!(summary["transcript"]["text"], "Hallo.");
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_starts_from_the_beginning() {
+        let (app, headers, token_id) = state_with_token("phone");
+        let id = Uuid::new_v4();
+        let (kept, _) = app.kept.register(token_id, id).unwrap();
+        kept.push("queued", json!({ "duration_ms": 1000, "parts": 1, "notices": [] }));
+        kept.push("assigned", json!({ "part": 0, "peer": "desk" }));
+        let response = job_events(State(app), headers, Path(id)).await.unwrap();
+        let body = tokio::spawn(text(response));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        kept.end(Ok(transcript()));
+        let body = tokio::time::timeout(Duration::from_secs(5), body)
+            .await
+            .unwrap()
+            .unwrap();
+        let names: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
+        assert_eq!(names, ["queued", "assigned", "done"]);
+    }
+
+    #[tokio::test]
+    async fn a_kept_job_runs_without_a_listener_and_frees_its_slot() {
+        let (app, _, token_id) = state_with_token("phone");
+        let (kept, _) = app.kept.register(token_id, Uuid::new_v4()).unwrap();
+        let guard = ActiveJobGuard::acquire(&app, token_id).unwrap();
+        let context = JobContext {
+            app: app.clone(),
+            token_id,
+            created_at: crate::db::now(),
+            started: Instant::now(),
+            notices: vec!["a notice".into()],
+            override_rejected: false,
+            guard,
+        };
+        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
+        let job = handle.job.clone();
+        keep(context, handle, kept.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Nobody follows it, and still nothing cancels it.
+        assert!(!job.cancel.is_cancelled());
+        assert_eq!(kept.status(), kept::Status::Queued);
+        job.fail("no peer could finish the job".into());
+        tokio::time::timeout(Duration::from_secs(5), kept.ended())
+            .await
+            .unwrap();
+        assert_eq!(kept.summary()["error"], "no peer could finish the job");
+        let names: Vec<_> = kept.events_from(0).0.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["queued", "notice", "error"]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(app.active_jobs.lock().unwrap().get(&token_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_stops_a_kept_job() {
+        let (app, headers, token_id) = state_with_token("phone");
+        let id = Uuid::new_v4();
+        let (kept, _) = app.kept.register(token_id, id).unwrap();
+        let guard = ActiveJobGuard::acquire(&app, token_id).unwrap();
+        let context = JobContext {
+            app: app.clone(),
+            token_id,
+            created_at: crate::db::now(),
+            started: Instant::now(),
+            notices: vec![],
+            override_rejected: false,
+            guard,
+        };
+        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
+        let job = handle.job.clone();
+        keep(context, handle, kept.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let response = stop_job(State(app.clone()), headers.clone(), Path(id)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(job.cancel.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), kept.ended())
+            .await
+            .unwrap();
+        let again = stop_job(State(app.clone()), headers, Path(id)).await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(kept.status(), kept::Status::Failed);
+        assert_eq!(kept.summary()["error"], kept::STOPPED);
+        // The audio is not kept for the hour after the end.
+        assert_eq!(Arc::strong_count(&job), 1);
+    }
+
+    #[test]
+    fn a_job_stopped_before_it_was_queued_ends_at_once() {
+        let (app, _, token_id) = state_with_token("phone");
+        let (kept, _) = app.kept.register(token_id, Uuid::new_v4()).unwrap();
+        assert!(kept.stop());
+        assert!(kept.has_ended());
+        assert!(!kept.stop());
+    }
+
+    #[tokio::test]
+    async fn an_upload_answers_from_the_kept_job() {
+        let (app, _, token_id) = state_with_token("phone");
+        let (kept, _) = app.kept.register(token_id, Uuid::new_v4()).unwrap();
+        let response = kept_answer(kept.clone(), false);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let summary: Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(summary["id"], kept.id.to_string());
+        assert_eq!(summary["status"], "queued");
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
