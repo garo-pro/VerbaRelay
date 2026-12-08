@@ -16,6 +16,7 @@ use verbarelay_protocol::{PEER_CONNECT_PATH, PEER_ENROLL_PATH};
 
 use crate::config::ServerConfig;
 use crate::db::Db;
+use crate::kept::KeptJobs;
 use crate::rate_limit::RateLimiter;
 use crate::scheduler::Scheduler;
 use crate::{api, openai, peers};
@@ -28,6 +29,8 @@ pub struct AppState {
     pub api_limiter: RateLimiter<Uuid>,
     pub enroll_limiter: RateLimiter<IpAddr>,
     pub active_jobs: Mutex<HashMap<Uuid, u32>>,
+    /// Jobs that run on when their caller disconnects.
+    pub kept: KeptJobs,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -39,6 +42,7 @@ impl AppState {
             api_limiter: RateLimiter::new(rl.requests_per_minute, rl.burst),
             enroll_limiter: RateLimiter::new(rl.enroll_attempts_per_minute, rl.enroll_attempts_per_minute),
             active_jobs: Mutex::new(HashMap::new()),
+            kept: KeptJobs::default(),
             config,
             db,
             scheduler,
@@ -70,6 +74,8 @@ pub fn router(state: SharedState) -> axum::Router {
             "/api/v1/transcriptions",
             post(api::transcribe).layer(DefaultBodyLimit::max(max_body)),
         )
+        .route("/api/v1/transcriptions/{id}", get(api::job).delete(api::stop_job))
+        .route("/api/v1/transcriptions/{id}/events", get(api::job_events))
         .route(PEER_ENROLL_PATH, post(peers::enroll))
         .route(PEER_CONNECT_PATH, get(peers::connect));
     if state.config.openai.enabled {

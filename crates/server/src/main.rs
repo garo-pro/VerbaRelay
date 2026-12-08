@@ -7,6 +7,7 @@ mod auth;
 mod config;
 mod db;
 mod formats;
+mod kept;
 mod logging;
 mod openai;
 mod peers;
