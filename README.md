@@ -87,7 +87,7 @@ The container runs as uid 10001, so the files in `./config` must be readable by 
 
 1. Extract `verbarelay-client-<version>-windows-x86_64.zip` into a folder you can write to, for example `%LOCALAPPDATA%\Programs\verbarelay`.
 2. Start `verbarelay-client.exe`. The setup window asks for the server address, the master password and the device name, detects the graphics hardware, measures CPU and GPU speed with a small test model, and preselects the recommended backend. Choosing CUDA downloads the CUDA package.
-3. From then on the client runs in the background and starts with Windows. Its tray icon shows whether it is connected or transcribing; its menu opens the settings, checks for updates right away and exits the client. Starting the executable again also opens the settings window.
+3. From then on the client runs in the background and starts with Windows. Its tray icon shows whether it is connected or transcribing. Clicking it, or pressing Enter or Space on it, opens the settings; its menu (right click or the context menu key) also checks for updates right away and exits the client. Starting the executable again also opens the settings window.
 
 The windows use native controls with labelled fields and are fully usable with screen readers such as NVDA.
 

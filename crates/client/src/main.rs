@@ -23,6 +23,8 @@ mod setup;
 mod tones;
 #[cfg(feature = "gui")]
 mod tray;
+#[cfg(all(windows, feature = "gui"))]
+mod tray_windows;
 mod updater;
 mod worker;
 
