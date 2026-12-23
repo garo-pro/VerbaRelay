@@ -22,8 +22,8 @@ use verbarelay_protocol::PROTOCOL_VERSION;
 use verbarelay_protocol::crypto::{self, PeerKeypair, SessionKeys};
 use verbarelay_protocol::frames::{AudioChunk, bytes_to_pcm};
 use verbarelay_protocol::messages::{
-    Backend, BenchmarkResult, DECLINE_BUSY, DECLINE_MODEL_MISSING, FEATURE_WARM_UP, ModelPolicy, PeerMessage,
-    ServerMessage, encode_sealed,
+    Backend, BenchmarkResult, DECLINE_BUSY, DECLINE_MODEL_MISSING, FEATURE_SCORE, FEATURE_WARM_UP, ModelPolicy,
+    PeerMessage, ServerMessage, encode_sealed,
 };
 use verbarelay_protocol::models::ModelSpec;
 use verbarelay_protocol::transcript::TranscriptResult;
@@ -328,11 +328,9 @@ impl Agent {
             device,
             models: self.store.available(&[]),
             busy: false,
-            features: self
-                .config
-                .warm_up
-                .then(|| FEATURE_WARM_UP.to_string())
-                .into_iter()
+            features: std::iter::once(FEATURE_SCORE)
+                .chain(self.config.warm_up.then_some(FEATURE_WARM_UP))
+                .map(str::to_string)
                 .collect(),
         };
         if sink.send(json_message(&hello)).await.is_err() {
@@ -350,6 +348,7 @@ impl Agent {
             server_version,
             policy,
             benchmark,
+            score,
         }) = welcome
         else {
             return SessionEnd::Disconnected(
@@ -365,6 +364,11 @@ impl Agent {
             s.backend = backend;
             s.accelerator = accelerator;
             s.last_error = None;
+            // An older server sends no score; then one measured earlier stays valid
+            // unless the server asks for a new benchmark.
+            if score.is_some() || benchmark.is_some() {
+                s.score = score;
+            }
             s.model = policy.enforced.as_ref().map(|m| m.name.clone());
         });
 
@@ -508,6 +512,7 @@ impl Agent {
                                     }
                                 }
                                 ServerMessage::RunBenchmark { request } => pending_benchmark = Some(request),
+                                ServerMessage::Score { score } => self.set_status(|s| s.score = Some(score)),
                                 ServerMessage::Revoked => break SessionEnd::Unauthorized,
                                 ServerMessage::Welcome { policy: new_policy, .. } => policy = new_policy,
                             }

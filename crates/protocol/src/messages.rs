@@ -199,6 +199,9 @@ pub const DECLINE_BUSY: &str = "busy";
 /// The peer understands [`ServerMessage::WarmUp`].
 pub const FEATURE_WARM_UP: &str = "warm_up";
 
+/// The peer understands [`ServerMessage::Score`].
+pub const FEATURE_SCORE: &str = "score";
+
 /// Messages sent from the server to a peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -210,7 +213,12 @@ pub enum ServerMessage {
         policy: ModelPolicy,
         /// The server has no valid score for this peer yet.
         benchmark: Option<BenchmarkRequest>,
+        /// The score the server already has for this peer (missing from servers up to 0.1.0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<f64>,
     },
+    /// The peer's score changed after a job. Only sent to peers with [`FEATURE_SCORE`].
+    Score { score: f64 },
     /// "Are you there and free?" for a job.
     Offer {
         job_id: Uuid,
@@ -283,6 +291,16 @@ mod tests {
             panic!("expected a hello");
         };
         assert!(features.is_empty());
+    }
+
+    #[test]
+    fn welcome_without_score_is_understood() {
+        let welcome = r#"{"type":"welcome","peer_id":"00000000-0000-0000-0000-000000000000",
+            "server_version":"0.1.0","policy":{"enforced":null,"allowed":[]},"benchmark":null}"#;
+        let ServerMessage::Welcome { score, .. } = serde_json::from_str(welcome).unwrap() else {
+            panic!("expected a welcome");
+        };
+        assert_eq!(score, None);
     }
 
     #[test]

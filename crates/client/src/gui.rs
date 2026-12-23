@@ -422,8 +422,7 @@ pub fn status_text(paths: &Paths, config: &ClientConfig) -> String {
             lines.push(format!("Device: {} via {}", s.accelerator, s.backend));
             lines.push(format!(
                 "Transcription score: {}",
-                s.score
-                    .map_or_else(|| "not measured in this session".into(), |v| format!("{v:.1}"))
+                s.score.map_or_else(|| "not known yet".into(), |v| format!("{v:.1}"))
             ));
             lines.push(format!("Currently working: {}", if s.working { "yes" } else { "no" }));
             lines.push(format!("Jobs finished since start: {}", s.jobs_done));

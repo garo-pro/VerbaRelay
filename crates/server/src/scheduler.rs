@@ -44,6 +44,8 @@ const WARM_AFTER_JOB: Duration = Duration::from_secs(1);
 
 /// Something to send to a peer's WebSocket.
 #[derive(Debug)]
+// The channels hold few messages, so the size of the largest one does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Outbound {
     Json(ServerMessage),
     Binary(Vec<u8>),
@@ -82,6 +84,8 @@ pub struct PeerConn {
     pub closed: CancellationToken,
     /// Whether the peer understands [`ServerMessage::WarmUp`].
     pub can_warm_up: bool,
+    /// The peer shows its score and wants to hear about changes.
+    pub wants_score: bool,
     pending_offers: Mutex<HashMap<Uuid, oneshot::Sender<OfferAnswer>>>,
     active: Mutex<HashMap<Uuid, Arc<ActiveJob>>>,
 }
@@ -110,6 +114,7 @@ impl PeerConn {
             tx,
             closed: CancellationToken::new(),
             can_warm_up: false,
+            wants_score: false,
             pending_offers: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
         }
@@ -673,6 +678,11 @@ impl Scheduler {
             .count()
     }
 
+    /// The valid score of a connected peer.
+    pub fn peer_score(&self, peer_id: Uuid) -> Option<f64> {
+        self.state.lock().unwrap().peers.get(&peer_id).and_then(|s| s.score)
+    }
+
     /// Number of connected peers.
     pub fn peer_count(&self) -> usize {
         self.state.lock().unwrap().peers.len()
@@ -942,6 +952,10 @@ impl Scheduler {
             }
             let score = slot.score.map_or(observed, |old| 0.8 * old + 0.2 * observed);
             slot.score = Some(score);
+            if slot.conn.wants_score {
+                // Only for display: when the channel is full, the next job brings a newer one.
+                let _ = slot.conn.tx.try_send(Outbound::Json(ServerMessage::Score { score }));
+            }
             slot.score_model.clone().map(|m| (score, m))
         };
         if let Some((score, model)) = updated
@@ -1768,6 +1782,35 @@ mod tests {
         let mut total = part;
         total.include(old_peer);
         assert_eq!((total.network, total.peer), (ms(20), ms(5)));
+    }
+
+    #[tokio::test]
+    async fn peers_learn_their_stored_and_refined_score() {
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        for wants_score in [true, false] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut conn = PeerConn::new(Uuid::new_v4(), "p".into(), PeerKeypair::generate().public_bytes(), tx);
+            conn.wants_score = wants_score;
+            let conn = Arc::new(conn);
+            let benchmark = scheduler.add_peer(
+                conn.clone(),
+                device(),
+                vec!["tiny".into()],
+                false,
+                Some(10.0),
+                Some("tiny".into()),
+            );
+            assert!(benchmark.is_none());
+            assert_eq!(scheduler.peer_score(conn.id), Some(10.0));
+
+            scheduler.update_score_from_job(conn.id, Some("tiny"), 20_000, 1_000);
+            assert_eq!(scheduler.peer_score(conn.id), Some(12.0));
+            match rx.try_recv() {
+                Ok(Outbound::Json(ServerMessage::Score { score })) => assert!(wants_score && score == 12.0),
+                Ok(_) => panic!("unexpected message"),
+                Err(_) => assert!(!wants_score),
+            }
+        }
     }
 
     /// A peer whose messages the test reads and answers itself.

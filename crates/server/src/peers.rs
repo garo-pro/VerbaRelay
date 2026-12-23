@@ -14,7 +14,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use verbarelay_protocol::crypto::decode_key;
-use verbarelay_protocol::messages::{EnrollRequest, EnrollResponse, FEATURE_WARM_UP, PeerMessage, ServerMessage};
+use verbarelay_protocol::messages::{
+    EnrollRequest, EnrollResponse, FEATURE_SCORE, FEATURE_WARM_UP, PeerMessage, ServerMessage,
+};
 use verbarelay_protocol::{PEER_TOKEN_PREFIX, PROTOCOL_VERSION};
 
 use crate::app::{ApiError, SharedState};
@@ -165,6 +167,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
     let (tx, mut rx) = mpsc::channel::<Outbound>(16);
     let mut conn = PeerConn::new(peer.id, peer.name.clone(), public_key, tx.clone());
     conn.can_warm_up = features.iter().any(|f| f == FEATURE_WARM_UP);
+    conn.wants_score = features.iter().any(|f| f == FEATURE_SCORE);
     let conn = Arc::new(conn);
     let accelerator = device.accelerator.clone();
     let benchmark = app
@@ -175,6 +178,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         policy: app.scheduler.policy(),
         benchmark,
+        score: app.scheduler.peer_score(peer.id),
     };
     if send_json(&mut sink, &welcome).await.is_err() {
         app.scheduler.remove_peer(&conn);
