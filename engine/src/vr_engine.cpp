@@ -292,6 +292,31 @@ int vr_engine_transcribe(
     return 0;
 }
 
+int vr_engine_warm_up(vr_context * ctx, int n_threads) {
+    if (ctx == nullptr || ctx->ctx == nullptr) {
+        return -1;
+    }
+    // whisper_full skips anything shorter than 100 ms.
+    static const float silence[WHISPER_SAMPLE_RATE / 5] = {};
+
+    // One small encoder pass and one token, without retries. whisper_full resets all of
+    // this, including the context length, when the next transcription starts.
+    whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    params.print_progress      = false;
+    params.print_realtime      = false;
+    params.print_special       = false;
+    params.print_timestamps    = false;
+    params.no_timestamps       = true;
+    params.single_segment      = true;
+    params.greedy.best_of      = 1;
+    params.temperature_inc     = 0.0f;
+    params.max_tokens          = 1;
+    params.language            = "en";
+    params.n_threads           = n_threads > 0 ? n_threads : params.n_threads;
+    params.audio_ctx           = std::min(256, whisper_n_audio_ctx(ctx->ctx));
+    return whisper_full(ctx->ctx, params, silence, WHISPER_SAMPLE_RATE / 5);
+}
+
 const char * vr_engine_last_language(vr_context * ctx) {
     return ctx != nullptr ? ctx->last_language.c_str() : "";
 }

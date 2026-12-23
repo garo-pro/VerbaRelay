@@ -157,6 +157,9 @@ pub enum PeerMessage {
         /// Names of the models available on disk.
         models: Vec<String>,
         busy: bool,
+        /// Optional messages this peer understands, e.g. [`FEATURE_WARM_UP`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     /// The set of models on disk changed (download finished).
     Models { models: Vec<String> },
@@ -193,6 +196,9 @@ pub const DECLINE_MODEL_MISSING: &str = "model_missing";
 /// Reason a peer gives when it is already working.
 pub const DECLINE_BUSY: &str = "busy";
 
+/// The peer understands [`ServerMessage::WarmUp`].
+pub const FEATURE_WARM_UP: &str = "warm_up";
+
 /// Messages sent from the server to a peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -221,6 +227,14 @@ pub enum ServerMessage {
         ephemeral_public_key: String,
         chunk_count: u32,
         sample_count: u64,
+    },
+    /// A job is expected soon: load the model and keep the GPU out of its power saving
+    /// state until the next job is done, but no longer than `duration_ms`. Only sent to
+    /// peers with [`FEATURE_WARM_UP`]; there is no answer.
+    WarmUp {
+        /// As in [`ServerMessage::Offer`].
+        model: Option<ModelSpec>,
+        duration_ms: u64,
     },
     /// Stop working on a job.
     Cancel { job_id: Uuid },
@@ -257,6 +271,18 @@ mod tests {
         assert!(json.contains("\"type\":\"offer_reply\""));
         let back: PeerMessage = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, PeerMessage::OfferReply { accept: true, .. }));
+    }
+
+    #[test]
+    fn hello_without_features_is_understood() {
+        // Peers up to 0.1.0 send no features; servers up to 0.1.0 ignore the field.
+        let hello = r#"{"type":"hello","protocol_version":1,"client_version":"0.1.0","device":{"hostname":"h","os":"o",
+            "arch":"a","cpu_name":"c","cpu_threads":1,"memory_total":1,"gpus":[],"backend":"cpu","accelerator":"c"},
+            "models":[],"busy":false}"#;
+        let PeerMessage::Hello { features, .. } = serde_json::from_str(hello).unwrap() else {
+            panic!("expected a hello");
+        };
+        assert!(features.is_empty());
     }
 
     #[test]

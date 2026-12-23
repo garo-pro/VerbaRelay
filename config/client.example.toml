@@ -18,6 +18,9 @@ threads = 0
 # ca_certificate = "/path/to/ca.pem"
 # Allow http:// servers. Only for local testing.
 allow_insecure = false
+# Let the server wake the GPU shortly before a job is expected. Short jobs are then
+# done several times faster.
+warm_up = true
 
 # Written by the setup. The token identifies this device; keep it private.
 # [credentials]

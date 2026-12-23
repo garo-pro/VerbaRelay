@@ -37,6 +37,10 @@ pub struct ClientConfig {
     /// Allow plain http:// servers. Only for testing; audio stays encrypted per job.
     #[serde(default)]
     pub allow_insecure: bool,
+    /// Let the server wake the GPU shortly before a job, so that short jobs do not wait
+    /// for it to leave its power saving state. Written only when off, for older versions.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub warm_up: bool,
     /// Set by enrollment.
     #[serde(default)]
     pub credentials: Option<Credentials>,
@@ -120,6 +124,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn default_model() -> String {
     models::DEFAULT_MODEL.to_string()
 }
@@ -143,6 +151,7 @@ impl ClientConfig {
             threads: 0,
             ca_certificate: None,
             allow_insecure: false,
+            warm_up: true,
             credentials: None,
             updates: UpdateSettings::default(),
             tones: ToneSettings::default(),

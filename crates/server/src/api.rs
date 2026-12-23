@@ -18,6 +18,8 @@
 //! The peer fields only work with `[api] allow_peer_selection = true`. A peer whose
 //! name contains a comma can only be selected with `peer` by its id.
 //!
+//! `POST /api/v1/warmup` announces a short recording; see [`warm_up`].
+//!
 //! A `VerbaRelay-Job-Id: <uuid>` header keeps the job when the caller disconnects; see
 //! [`crate::kept`] for that and for `GET /api/v1/transcriptions/{id}` and `.../events`.
 
@@ -448,6 +450,34 @@ pub async fn transcribe(
     }
 }
 
+/// Bounds of the `seconds` parameter of a warm-up.
+const WARM_UP_DEFAULT_SECS: u64 = 30;
+const WARM_UP_MAX_SECS: u64 = 120;
+
+#[derive(Deserialize)]
+pub struct WarmUpQuery {
+    model: Option<String>,
+    seconds: Option<u64>,
+}
+
+/// `POST /api/v1/warmup`: the caller is about to send a short recording. Wakes the GPU of
+/// the peer that would get it now, so that it does not have to wait for that.
+pub async fn warm_up(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<WarmUpQuery>,
+) -> Result<Response, ApiError> {
+    let token_id = authenticate(&app, &headers)?;
+    if let Err(wait) = app.warm_up_limiter.check(&token_id) {
+        return Err(ApiError::too_many("rate limit exceeded", wait));
+    }
+    let name = query.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let (model, _, _) = resolve_model(&app, name)?;
+    let seconds = query.seconds.unwrap_or(WARM_UP_DEFAULT_SECS).clamp(1, WARM_UP_MAX_SECS);
+    let warming = app.scheduler.warm_up(model.as_ref(), Duration::from_secs(seconds));
+    Ok((StatusCode::ACCEPTED, Json(json!({ "warming": warming }))).into_response())
+}
+
 pub(crate) struct JobContext {
     app: SharedState,
     token_id: Uuid,
@@ -842,7 +872,6 @@ fn stream_response(
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use std::time::Duration;
 
     use crate::app::AppState;
     use crate::config::ServerConfig;
@@ -910,6 +939,35 @@ mod tests {
             header.to_str().unwrap(),
             "upload;dur=0.4, decode;dur=0.7, queue;dur=0.1, network;dur=9.0, peer;dur=1.0, engine;dur=80.0, total;dur=92.3"
         );
+    }
+
+    #[tokio::test]
+    async fn announcing_a_job_needs_a_token_and_does_not_use_up_requests() {
+        let (state, headers, id) = state_with_token("phone");
+        let warm = |headers: HeaderMap, model: Option<&str>| {
+            let query = Query(WarmUpQuery {
+                model: model.map(str::to_string),
+                seconds: None,
+            });
+            warm_up(State(state.clone()), headers, query)
+        };
+        let status = |result: Result<Response, ApiError>| result.map_or_else(|e| e.status, |r| r.status());
+        assert_eq!(status(warm(HeaderMap::new(), None).await), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status(warm(headers.clone(), Some("nope")).await),
+            StatusCode::BAD_REQUEST
+        );
+
+        let answer = warm(headers.clone(), Some("large-v3-turbo")).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+        assert_eq!(text(answer).await, r#"{"warming":false}"#, "no peer is connected");
+
+        let burst = state.config.rate_limit.burst;
+        for _ in 0..burst {
+            let _ = warm(headers.clone(), None).await;
+        }
+        assert_eq!(status(warm(headers, None).await), StatusCode::TOO_MANY_REQUESTS);
+        assert!(state.api_limiter.check(&id).is_ok());
     }
 
     #[tokio::test]

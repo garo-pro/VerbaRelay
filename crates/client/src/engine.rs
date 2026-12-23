@@ -233,6 +233,19 @@ impl Model<'_> {
     }
 }
 
+impl Model<'_> {
+    /// Keeps the GPU busy for a few milliseconds. Fails if the engine is too old for it.
+    pub fn warm_up(&self) -> anyhow::Result<()> {
+        type WarmUp = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+        let warm_up = unsafe { self.engine.symbol::<WarmUp>(b"vr_engine_warm_up\0")? };
+        // More threads would not make it faster: the GPU does the work.
+        match unsafe { warm_up(self.ctx, 1) } {
+            0 => Ok(()),
+            code => bail!("warming up failed with code {code}"),
+        }
+    }
+}
+
 impl Drop for Model<'_> {
     fn drop(&mut self) {
         if let Ok(free) = unsafe {

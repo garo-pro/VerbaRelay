@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -42,6 +43,10 @@ pub enum WorkerRequest {
         language: Option<String>,
         translate: bool,
         samples: u64,
+    },
+    /// A job is expected: keep the GPU awake until it is done, at most this long.
+    WarmUp {
+        duration_ms: u64,
     },
     Cancel,
     Shutdown,
@@ -94,7 +99,91 @@ enum Incoming {
         translate: bool,
         pcm: Vec<i16>,
     },
+    WarmUp(Duration),
     Shutdown,
+}
+
+/// Keeps the GPU awake while a job is expected.
+///
+/// An idle GPU lowers its clocks within seconds, and a short job is over before they are
+/// back up: on an RTX 4070 it takes 500 ms instead of 80 ms. Clocks follow the load, so
+/// the worker produces some, in pulses short enough that a job hardly waits for one.
+struct WarmUp {
+    started: Instant,
+    until: Instant,
+}
+
+impl WarmUp {
+    /// Pulses without a pause until the GPU has reached its full clocks.
+    const WAKE: Duration = Duration::from_millis(600);
+    /// Afterwards the first part of every cycle is enough to stay there, at less than half
+    /// the power.
+    const CYCLE: Duration = Duration::from_millis(1000);
+    const ACTIVE: Duration = Duration::from_millis(200);
+    const MAX: Duration = Duration::from_secs(600);
+
+    /// A new warm-up, or a longer one if there is one already.
+    fn request(current: Option<Self>, now: Instant, duration: Duration) -> Self {
+        let until = now + duration.min(Self::MAX);
+        match current {
+            Some(warm_up) if warm_up.until > now => Self {
+                until: warm_up.until.max(until),
+                ..warm_up
+            },
+            _ => Self { started: now, until },
+        }
+    }
+
+    /// How long to rest before the next pulse; `None` when the time is up.
+    fn pause(&self, now: Instant) -> Option<Duration> {
+        if now >= self.until {
+            return None;
+        }
+        let Some(holding) = now.duration_since(self.started).checked_sub(Self::WAKE) else {
+            return Some(Duration::ZERO);
+        };
+        let in_cycle = Duration::from_nanos((holding.as_nanos() % Self::CYCLE.as_nanos()) as u64);
+        Some(if in_cycle < Self::ACTIVE {
+            Duration::ZERO
+        } else {
+            Self::CYCLE - in_cycle
+        })
+    }
+}
+
+/// The next job or shutdown (`None` when the reader is gone). Keeps the GPU warm while
+/// waiting, if asked to.
+fn next_incoming(
+    incoming: &std::sync::mpsc::Receiver<Incoming>,
+    mut pulse: impl FnMut() -> anyhow::Result<()>,
+) -> Option<Incoming> {
+    let mut warm_up: Option<WarmUp> = None;
+    loop {
+        let pause = warm_up.as_ref().and_then(|w| w.pause(Instant::now()));
+        let received = match pause {
+            Some(pause) => match incoming.recv_timeout(pause) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            },
+            None => {
+                warm_up = None;
+                Some(incoming.recv().ok()?)
+            }
+        };
+        match received {
+            Some(Incoming::WarmUp(duration)) => {
+                warm_up = Some(WarmUp::request(warm_up, Instant::now(), duration));
+            }
+            Some(other) => return Some(other),
+            None => {
+                if let Err(e) = pulse() {
+                    eprintln!("{e:#}");
+                    warm_up = None;
+                }
+            }
+        }
+    }
 }
 
 /// Entry point of `verbarelay-client worker`.
@@ -161,6 +250,12 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
                         pcm,
                     });
                 }
+                Ok(WorkerRequest::WarmUp { duration_ms }) => {
+                    // The CPU does not need it; for that backend loading the model was all.
+                    if backend != Backend::Cpu {
+                        let _ = jobs_tx.send(Incoming::WarmUp(Duration::from_millis(duration_ms)));
+                    }
+                }
                 Ok(WorkerRequest::Cancel) => reader_abort.store(1, Ordering::SeqCst),
                 Ok(WorkerRequest::Shutdown) | Err(_) => {
                     reader_abort.store(1, Ordering::SeqCst);
@@ -171,11 +266,11 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
         }
     });
 
-    while let Ok(Incoming::Job {
+    while let Some(Incoming::Job {
         language,
         translate,
         pcm,
-    }) = jobs_rx.recv()
+    }) = next_incoming(&jobs_rx, || model.warm_up())
     {
         let samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
         drop(pcm);
@@ -366,6 +461,12 @@ impl WorkerHandle {
         })
     }
 
+    /// Asks the worker to keep the GPU awake until the next job is done.
+    pub async fn warm_up(&self, duration_ms: u64) -> std::io::Result<()> {
+        let json = serde_json::to_vec(&WorkerRequest::WarmUp { duration_ms }).expect("requests serialize");
+        write_frame_async(&self.stdin, KIND_JSON, &json).await
+    }
+
     /// Transcribes audio, reporting segments as they come.
     pub async fn transcribe(
         &mut self,
@@ -459,5 +560,62 @@ mod tests {
         assert_eq!(kind, KIND_JSON);
         let request: WorkerRequest = serde_json::from_slice(&payload).unwrap();
         assert!(matches!(request, WorkerRequest::Cancel));
+    }
+
+    #[test]
+    fn warm_up_wakes_then_holds_then_ends() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let warm_up = WarmUp::request(None, start, ms(5_000));
+        assert_eq!(warm_up.pause(start), Some(ms(0)));
+        assert_eq!(warm_up.pause(start + ms(599)), Some(ms(0)));
+        assert_eq!(warm_up.pause(start + ms(700)), Some(ms(0)));
+        assert_eq!(warm_up.pause(start + ms(900)), Some(ms(700)));
+        assert_eq!(warm_up.pause(start + ms(1_650)), Some(ms(0)));
+        assert_eq!(warm_up.pause(start + ms(5_000)), None);
+
+        // A second request extends the first and never shortens it.
+        let warm_up = WarmUp::request(Some(warm_up), start + ms(900), ms(1_000));
+        assert_eq!((warm_up.started, warm_up.until), (start, start + ms(5_000)));
+        let warm_up = WarmUp::request(Some(warm_up), start + ms(4_900), ms(1_000));
+        assert_eq!((warm_up.started, warm_up.until), (start, start + ms(5_900)));
+        // After the end it starts over.
+        let warm_up = WarmUp::request(Some(warm_up), start + ms(9_000), ms(1_000));
+        assert_eq!(warm_up.started, start + ms(9_000));
+    }
+
+    #[test]
+    fn a_job_ends_the_warm_up() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Incoming::WarmUp(Duration::from_secs(60))).unwrap();
+        let mut pulses = 0;
+        let mut tx = Some(tx);
+        let next = next_incoming(&rx, || {
+            pulses += 1;
+            if pulses == 3 {
+                let _ = tx.take().unwrap().send(Incoming::Shutdown);
+            }
+            Ok(())
+        });
+        assert!(matches!(next, Some(Incoming::Shutdown)));
+        assert_eq!(pulses, 3);
+        assert!(next_incoming(&rx, || panic!("nothing is expected any more")).is_none());
+    }
+
+    #[test]
+    fn an_engine_that_cannot_warm_up_is_asked_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Incoming::WarmUp(Duration::from_secs(60))).unwrap();
+        let mut pulses = 0;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = tx.send(Incoming::Shutdown);
+        });
+        let next = next_incoming(&rx, || {
+            pulses += 1;
+            bail!("too old")
+        });
+        assert!(matches!(next, Some(Incoming::Shutdown)));
+        assert_eq!(pulses, 1);
     }
 }

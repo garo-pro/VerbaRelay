@@ -305,6 +305,7 @@ async fn serve(config: ServerConfig) -> anyhow::Result<()> {
                 Err(e) => warn!("expiring peers failed: {e:#}"),
             }
             housekeeping.api_limiter.cleanup();
+            housekeeping.warm_up_limiter.cleanup();
             housekeeping.enroll_limiter.cleanup();
         }
     });

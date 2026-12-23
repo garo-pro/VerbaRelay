@@ -35,6 +35,13 @@ use crate::db::{Db, PartRecord};
 /// How long a peer that declined with "busy" is skipped.
 const BUSY_COOLDOWN: Duration = Duration::from_secs(2);
 
+/// Recordings up to this length are done so fast that a peer with a sleeping GPU loses
+/// more time than a somewhat slower one with a warm GPU.
+const SHORT_JOB_MS: u64 = 30_000;
+
+/// How long a GPU keeps its clocks up after a job, without any help.
+const WARM_AFTER_JOB: Duration = Duration::from_secs(1);
+
 /// Something to send to a peer's WebSocket.
 #[derive(Debug)]
 pub enum Outbound {
@@ -73,6 +80,8 @@ pub struct PeerConn {
     pub public_key: [u8; 32],
     pub tx: mpsc::Sender<Outbound>,
     pub closed: CancellationToken,
+    /// Whether the peer understands [`ServerMessage::WarmUp`].
+    pub can_warm_up: bool,
     pending_offers: Mutex<HashMap<Uuid, oneshot::Sender<OfferAnswer>>>,
     active: Mutex<HashMap<Uuid, Arc<ActiveJob>>>,
 }
@@ -100,6 +109,7 @@ impl PeerConn {
             public_key,
             tx,
             closed: CancellationToken::new(),
+            can_warm_up: false,
             pending_offers: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
         }
@@ -446,6 +456,12 @@ struct WorkItem {
     last_error: Mutex<Option<String>>,
 }
 
+impl WorkItem {
+    fn is_short(&self) -> bool {
+        self.job.parts[self.part].audio_ms() <= SHORT_JOB_MS
+    }
+}
+
 struct PeerSlot {
     conn: Arc<PeerConn>,
     device: DeviceInfo,
@@ -457,6 +473,8 @@ struct PeerSlot {
     /// The peer said it is busy (benchmark, model loading); ask again after this.
     busy_until: Option<Instant>,
     assigned: Option<Uuid>,
+    /// Until then the GPU is assumed to be out of its power saving state.
+    warm_until: Option<Instant>,
 }
 
 impl PeerSlot {
@@ -469,6 +487,21 @@ impl PeerSlot {
             && !self.busy
             && self.busy_until.is_none_or(|t| Instant::now() >= t)
             && !self.conn.closed.is_cancelled()
+    }
+
+    fn is_warm(&self) -> bool {
+        self.warm_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// The best peer for a job: the fastest, or for a short job a warm one that is at
+    /// least half as fast.
+    fn fastest<'a>(slots: impl Iterator<Item = &'a PeerSlot>, short: bool) -> Option<&'a PeerSlot> {
+        let slots: Vec<&PeerSlot> = slots.collect();
+        let top = slots.iter().map(|s| s.rank()).fold(0.0, f64::max);
+        let ready = |s: &PeerSlot| short && s.is_warm() && s.rank() * 2.0 >= top;
+        slots
+            .into_iter()
+            .max_by(|a, b| ready(a).cmp(&ready(b)).then(a.rank().total_cmp(&b.rank())))
     }
 
     fn has_model(&self, model: Option<&ModelSpec>) -> bool {
@@ -560,6 +593,7 @@ impl Scheduler {
             busy,
             busy_until: None,
             assigned: None,
+            warm_until: None,
         };
         let old = self.state.lock().unwrap().peers.insert(conn.id, slot);
         if let Some(old) = old {
@@ -770,17 +804,14 @@ impl Scheduler {
         // can take the job right now (offline, busy, without the model or tried).
         if filter.prefer && !filter.only.is_empty() {
             let model = item.job.model.as_ref();
-            let preferred = state
-                .peers
-                .values()
-                .filter(|s| {
-                    filter.listed(s.conn.id, &s.conn.name)
-                        && !filter.excluded(s.conn.id, &s.conn.name)
-                        && s.is_free()
-                        && s.has_model(model)
-                        && !tried.contains(&s.conn.id)
-                })
-                .max_by(|a, b| a.rank().total_cmp(&b.rank()));
+            let preferred = state.peers.values().filter(|s| {
+                filter.listed(s.conn.id, &s.conn.name)
+                    && !filter.excluded(s.conn.id, &s.conn.name)
+                    && s.is_free()
+                    && s.has_model(model)
+                    && !tried.contains(&s.conn.id)
+            });
+            let preferred = PeerSlot::fastest(preferred, item.is_short());
             if let Some(preferred) = preferred {
                 return Some(preferred.conn.id);
             }
@@ -796,12 +827,11 @@ impl Scheduler {
         allowed: impl Fn(&PeerSlot) -> bool,
     ) -> Option<Uuid> {
         let model = item.job.model.as_ref();
-        let best = state
+        let able = state
             .peers
             .values()
-            .filter(|s| allowed(s) && s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id))
-            .max_by(|a, b| a.rank().total_cmp(&b.rank()));
-        if let Some(best) = best {
+            .filter(|s| allowed(s) && s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id));
+        if let Some(best) = PeerSlot::fastest(able, item.is_short()) {
             return Some(best.conn.id);
         }
         // Nobody has the model. If no connected peer has it at all, ask the best free
@@ -831,6 +861,46 @@ impl Scheduler {
         }
         drop(state);
         self.wake.notify_one();
+    }
+
+    /// Wakes the GPU of the peer that would get a short job now. Returns whether there is
+    /// such a peer. A clearly faster one that cannot be woken gets the job anyway, so then
+    /// nobody is.
+    pub fn warm_up(&self, model: Option<&ModelSpec>, duration: Duration) -> bool {
+        let conn = {
+            let mut state = self.state.lock().unwrap();
+            let free = || state.peers.values().filter(|s| s.is_free() && s.has_model(model));
+            let top = free().map(PeerSlot::rank).fold(0.0, f64::max);
+            let able = free().filter(|s| s.conn.can_warm_up && s.rank() * 2.0 >= top);
+            let Some(id) = PeerSlot::fastest(able, true).map(|s| s.conn.id) else {
+                return false;
+            };
+            let slot = state.peers.get_mut(&id).expect("picked peer exists");
+            slot.warm_until = slot.warm_until.max(Some(Instant::now() + duration));
+            slot.conn.clone()
+        };
+        Self::send_warm_up(&conn, model, duration)
+    }
+
+    fn send_warm_up(conn: &PeerConn, model: Option<&ModelSpec>, duration: Duration) -> bool {
+        let message = ServerMessage::WarmUp {
+            model: model.cloned(),
+            duration_ms: duration.as_millis() as u64,
+        };
+        conn.tx.try_send(Outbound::Json(message)).is_ok()
+    }
+
+    /// Notes that a peer just finished an item, which also ended its warm-up, and starts
+    /// the next one if configured.
+    fn warm_after_job(&self, conn: &PeerConn, item: &WorkItem) {
+        let keep = Duration::from_secs(self.config.scheduling.keep_warm_secs);
+        let keep = (conn.can_warm_up && item.is_short() && !keep.is_zero()).then_some(keep);
+        if let Some(slot) = self.state.lock().unwrap().peers.get_mut(&conn.id) {
+            slot.warm_until = Some(Instant::now() + keep.unwrap_or(WARM_AFTER_JOB));
+        }
+        if let Some(keep) = keep {
+            Self::send_warm_up(conn, item.job.model.as_ref(), keep);
+        }
     }
 
     fn requeue(&self, item: Arc<WorkItem>) {
@@ -1033,6 +1103,7 @@ impl Scheduler {
                     .include(Timings::of_part(queue, offer_started.elapsed(), &result));
                 // The caller first, the bookkeeping afterwards.
                 job.complete_part(item.part, result);
+                self.warm_after_job(&conn, &item);
                 self.release(conn.id, &item);
                 self.finish_record(record);
                 self.update_score_from_job(
@@ -1702,12 +1773,9 @@ mod tests {
     /// A peer whose messages the test reads and answers itself.
     fn manual_peer(scheduler: &Arc<Scheduler>, name: &str, score: f64) -> (Arc<PeerConn>, mpsc::Receiver<Outbound>) {
         let (tx, rx) = mpsc::channel(64);
-        let conn = Arc::new(PeerConn::new(
-            Uuid::new_v4(),
-            name.into(),
-            PeerKeypair::generate().public_bytes(),
-            tx,
-        ));
+        let mut conn = PeerConn::new(Uuid::new_v4(), name.into(), PeerKeypair::generate().public_bytes(), tx);
+        conn.can_warm_up = !name.starts_with("old");
+        let conn = Arc::new(conn);
         scheduler.add_peer(
             conn.clone(),
             device(),
@@ -1791,6 +1859,76 @@ mod tests {
         assert!(conn.active.lock().unwrap().is_empty());
         let results = handle.outcome.await.unwrap().unwrap();
         assert_eq!(results[0].segments[0].text, "16000", "the next peer did the job");
+    }
+
+    #[tokio::test]
+    async fn an_announced_short_job_goes_to_the_peer_that_was_woken() {
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        let model = verbarelay_protocol::models::find("tiny");
+        let half_minute = Duration::from_secs(30);
+        assert!(!scheduler.warm_up(model.as_ref(), half_minute), "nobody is connected");
+
+        let (_old, mut old_rx) = manual_peer(&scheduler, "old and fastest", 14.0);
+        assert!(
+            !scheduler.warm_up(model.as_ref(), half_minute),
+            "it does not know the message"
+        );
+        let (_slow, mut slow_rx) = manual_peer(&scheduler, "cpu", 1.0);
+        assert!(
+            !scheduler.warm_up(model.as_ref(), half_minute),
+            "a much slower peer would not get the job"
+        );
+        let (_new, mut new_rx) = manual_peer(&scheduler, "new", 13.0);
+        assert!(scheduler.warm_up(model.as_ref(), half_minute));
+        assert!(matches!(
+            next(&mut new_rx).await,
+            Outbound::Json(ServerMessage::WarmUp { duration_ms: 30_000, model: Some(m) }) if m.name == "tiny"
+        ));
+
+        tokio::spawn(scheduler.clone().run());
+        let short = tiny_job(16_000);
+        scheduler.submit(short.job.clone());
+        assert!(matches!(
+            next(&mut new_rx).await,
+            Outbound::Json(ServerMessage::Offer { .. })
+        ));
+        // Speed matters more for a long recording.
+        let long = tiny_job(16_000 * 31);
+        scheduler.submit(long.job.clone());
+        assert!(matches!(
+            next(&mut old_rx).await,
+            Outbound::Json(ServerMessage::Offer { .. })
+        ));
+        assert!(slow_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_kept_warm_after_a_short_job_if_configured() {
+        for (keep_warm_secs, audio_secs, expected) in [(20, 1, true), (20, 31, false), (0, 1, false)] {
+            let mut config = (*test_config()).clone();
+            config.scheduling.keep_warm_secs = keep_warm_secs;
+            let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+            let (conn, mut rx) = manual_peer(&scheduler, "new", 1.0);
+            let handle = tiny_job(16_000 * audio_secs);
+            let item = WorkItem {
+                key: Uuid::new_v4(),
+                job: handle.job.clone(),
+                part: 0,
+                tried: Mutex::new(HashSet::new()),
+                attempts: AtomicU32::new(0),
+                enqueued_at: Instant::now(),
+                last_error: Mutex::new(None),
+            };
+            scheduler.warm_after_job(&conn, &item);
+            let sent = matches!(
+                rx.try_recv(),
+                Ok(Outbound::Json(ServerMessage::WarmUp {
+                    duration_ms: 20_000,
+                    ..
+                }))
+            );
+            assert_eq!(sent, expected, "keep {keep_warm_secs}, audio {audio_secs}");
+        }
     }
 
     #[tokio::test]

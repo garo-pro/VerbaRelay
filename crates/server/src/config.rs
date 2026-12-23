@@ -120,6 +120,9 @@ pub struct SchedulingSection {
     /// A job may take at most audio length times this factor (but at least two minutes).
     #[serde(default = "default_job_timeout_factor")]
     pub job_timeout_factor: f64,
+    /// How long a peer's GPU is kept awake after a short job, for the next one (0: not at all).
+    #[serde(default)]
+    pub keep_warm_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +254,7 @@ impl Default for SchedulingSection {
             queue_timeout_secs: default_queue_timeout(),
             max_attempts: default_max_attempts(),
             job_timeout_factor: default_job_timeout_factor(),
+            keep_warm_secs: 0,
         }
     }
 }

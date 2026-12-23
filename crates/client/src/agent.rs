@@ -22,8 +22,8 @@ use verbarelay_protocol::PROTOCOL_VERSION;
 use verbarelay_protocol::crypto::{self, PeerKeypair, SessionKeys};
 use verbarelay_protocol::frames::{AudioChunk, bytes_to_pcm};
 use verbarelay_protocol::messages::{
-    Backend, BenchmarkResult, DECLINE_BUSY, DECLINE_MODEL_MISSING, ModelPolicy, PeerMessage, ServerMessage,
-    encode_sealed,
+    Backend, BenchmarkResult, DECLINE_BUSY, DECLINE_MODEL_MISSING, FEATURE_WARM_UP, ModelPolicy, PeerMessage,
+    ServerMessage, encode_sealed,
 };
 use verbarelay_protocol::models::ModelSpec;
 use verbarelay_protocol::transcript::TranscriptResult;
@@ -72,8 +72,9 @@ enum Internal {
     BenchmarkDone(anyhow::Result<BenchmarkResult>),
 }
 
-/// Decrypted audio and the job's keys, handed from the connection to the job task.
-type AudioDelivery = (Zeroizing<Vec<i16>>, Arc<SessionKeys>);
+/// Decrypted audio, the job's keys and when the audio was complete, handed from the
+/// connection to the job task.
+type AudioDelivery = (Zeroizing<Vec<i16>>, Arc<SessionKeys>, Instant);
 
 struct CurrentJob {
     id: Uuid,
@@ -211,6 +212,7 @@ impl Agent {
                     let reconnect = new.server_url != self.config.server_url
                         || new.backend != self.config.backend
                         || new.device_name != self.config.device_name
+                        || new.warm_up != self.config.warm_up
                         || new.credentials.as_ref().map(|c| &c.token)
                             != self.config.credentials.as_ref().map(|c| &c.token);
                     let _ = self.settings_tx.send(new.updates.clone());
@@ -326,6 +328,12 @@ impl Agent {
             device,
             models: self.store.available(&[]),
             busy: false,
+            features: self
+                .config
+                .warm_up
+                .then(|| FEATURE_WARM_UP.to_string())
+                .into_iter()
+                .collect(),
         };
         if sink.send(json_message(&hello)).await.is_err() {
             return SessionEnd::Disconnected("sending hello failed".into());
@@ -483,6 +491,16 @@ impl Agent {
                                         Err(e) => fail_job(&out_tx, job, &format!("key exchange failed: {e:#}")),
                                     }
                                 }
+                                ServerMessage::WarmUp { model, duration_ms } => {
+                                    let spec = model.or_else(|| self.own_model(&policy)).filter(|s| self.store.has(s));
+                                    if let Some(spec) = spec
+                                        && self.config.warm_up
+                                        && !benchmarking
+                                        && self.staged.is_none()
+                                    {
+                                        self.spawn_warm_up(&spec, duration_ms);
+                                    }
+                                }
                                 ServerMessage::Cancel { job_id } => {
                                     if let Some(job) = current.as_ref().filter(|j| j.id == job_id) {
                                         info!(%job_id, "job cancelled by the server");
@@ -624,6 +642,27 @@ impl Agent {
         });
     }
 
+    /// Loads the model if needed and wakes the GPU for a job that is about to come.
+    fn spawn_warm_up(&self, spec: &ModelSpec, duration_ms: u64) {
+        let worker = self.worker.clone();
+        let path = self.store.path_of(spec);
+        let backend = self.config.backend;
+        let threads = self.config.threads;
+        tokio::spawn(async move {
+            let mut guard = worker.lock().await;
+            // A failure here is not counted: the job itself will report it.
+            match ensure_worker(&mut guard, &path, backend, threads).await {
+                Ok(handle) => {
+                    if handle.warm_up(duration_ms).await.is_err() {
+                        warn!("the worker process is gone");
+                        guard.take();
+                    }
+                }
+                Err(e) => warn!("warming up failed: {e:#}"),
+            }
+        });
+    }
+
     fn spawn_job(&self, job: JobSpec) {
         let worker = self.worker.clone();
         let backend = self.config.backend;
@@ -684,7 +723,7 @@ fn receive_chunk(job: &mut CurrentJob, chunk: AudioChunk) -> Result<(), String> 
             return Err("audio length does not match the header".into());
         }
         if let Some(tx) = job.audio_tx.take() {
-            let _ = tx.send((pcm, assembly.keys));
+            let _ = tx.send((pcm, assembly.keys, Instant::now()));
         }
     }
     Ok(())
@@ -751,8 +790,8 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, backend
             () = cancel.cancelled() => None,
             () = tokio::time::sleep(Duration::from_secs(600)) => None,
         };
-        if let Some((pcm, keys)) = audio {
-            let audio_ready = Instant::now();
+        // The clock starts when the audio arrived, which may be before the model was loaded.
+        if let Some((pcm, keys, audio_ready)) = audio {
             let mut seq: u32 = 0;
             let mut first_segment_ms = None;
             let result = handle

@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use verbarelay_protocol::crypto::decode_key;
-use verbarelay_protocol::messages::{EnrollRequest, EnrollResponse, PeerMessage, ServerMessage};
+use verbarelay_protocol::messages::{EnrollRequest, EnrollResponse, FEATURE_WARM_UP, PeerMessage, ServerMessage};
 use verbarelay_protocol::{PEER_TOKEN_PREFIX, PROTOCOL_VERSION};
 
 use crate::app::{ApiError, SharedState};
@@ -131,6 +131,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
         device,
         models,
         busy,
+        features,
     }) = hello
     else {
         debug!(peer = %peer.id, "connection closed before hello");
@@ -162,7 +163,9 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
     };
 
     let (tx, mut rx) = mpsc::channel::<Outbound>(16);
-    let conn = Arc::new(PeerConn::new(peer.id, peer.name.clone(), public_key, tx.clone()));
+    let mut conn = PeerConn::new(peer.id, peer.name.clone(), public_key, tx.clone());
+    conn.can_warm_up = features.iter().any(|f| f == FEATURE_WARM_UP);
+    let conn = Arc::new(conn);
     let accelerator = device.accelerator.clone();
     let benchmark = app
         .scheduler

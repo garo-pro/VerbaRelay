@@ -67,6 +67,11 @@ queue_timeout_secs = 300
 max_attempts = 3
 # A job may take at most (audio length x factor), but at least two minutes.
 job_timeout_factor = 4.0
+# Keep a peer's GPU out of its power saving state for this many seconds after a job
+# of up to 30 seconds of audio, at most 600. The next short job then takes about
+# 400 ms less, but the GPU draws about 60 watts more meanwhile. 0 turns it off;
+# callers can also announce a job with POST /api/v1/warmup, which costs far less.
+keep_warm_secs = 0
 
 [splitting]
 # Split long recordings at pauses and transcribe the parts on several idle peers.

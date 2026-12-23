@@ -27,6 +27,8 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub scheduler: Arc<Scheduler>,
     pub api_limiter: RateLimiter<Uuid>,
+    /// Announcing a job must not use up the requests the job itself needs.
+    pub warm_up_limiter: RateLimiter<Uuid>,
     pub enroll_limiter: RateLimiter<IpAddr>,
     pub active_jobs: Mutex<HashMap<Uuid, u32>>,
     /// Jobs that run on when their caller disconnects.
@@ -40,6 +42,7 @@ impl AppState {
         let rl = &config.rate_limit;
         Arc::new(Self {
             api_limiter: RateLimiter::new(rl.requests_per_minute, rl.burst),
+            warm_up_limiter: RateLimiter::new(rl.requests_per_minute, rl.burst),
             enroll_limiter: RateLimiter::new(rl.enroll_attempts_per_minute, rl.enroll_attempts_per_minute),
             active_jobs: Mutex::new(HashMap::new()),
             kept: KeptJobs::default(),
@@ -74,6 +77,7 @@ pub fn router(state: SharedState) -> axum::Router {
             "/api/v1/transcriptions",
             post(api::transcribe).layer(DefaultBodyLimit::max(max_body)),
         )
+        .route("/api/v1/warmup", post(api::warm_up))
         .route("/api/v1/transcriptions/{id}", get(api::job).delete(api::stop_job))
         .route("/api/v1/transcriptions/{id}/events", get(api::job_events))
         .route(PEER_ENROLL_PATH, post(peers::enroll))

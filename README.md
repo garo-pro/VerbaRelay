@@ -172,9 +172,17 @@ With `stream=true` the response is an event stream: `queued`, `notice`, `assigne
 
 Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
 
-**Where the time went.** Answers that carry a transcript (not event streams and kept jobs) have a `Server-Timing` header, in milliseconds, also on the OpenAI compatible endpoints: `upload` (receiving the request), `decode` (the audio), `queue` (waiting for a free peer), `network` (between server and peer), `peer` (on the peer, around the engine; 0 for clients that don't report it yet), `engine` (the transcription) and `total`. For split recordings each is the longest of the parts.
+**Where the time went.** Answers that carry a transcript (not event streams and kept jobs) have a `Server-Timing` header, in milliseconds, also on the OpenAI compatible endpoints: `upload` (receiving the request), `decode` (the audio), `queue` (waiting for a free peer), `network` (between server and peer), `peer` (on the peer, around the engine, such as loading the model; 0 for clients that don't report it yet), `engine` (the transcription) and `total`. For split recordings each is the longest of the parts.
 
 **Jobs that outlive the connection.** Normally a job stops when the caller disconnects. Send a `VerbaRelay-Job-Id` header with a UUID of your choosing and the job is kept instead: it runs to the end without anyone listening, and its result stays available for an hour after it ends. This is for phones, which hand the upload to their background transfer service and may lock the screen or leave the app before the transcript is done. Without `stream=true` the upload is answered right away with status 202 and the job's state; with `stream=true` it gets the event stream as usual. Sending the same id again (a retried upload) never starts a second job; another token can't use the id (409).
+
+### `POST /api/v1/warmup`
+
+Announces a short recording, for callers that want the transcript as soon as possible, such as a voice assistant that hears somebody start to speak. An idle GPU lowers its clocks within seconds and needs about half a second to raise them again, several times longer than transcribing a sentence takes. This call makes the peer that would get the job now load the model and wake its GPU; the next jobs of up to 30 seconds then go to that peer. It stays awake until a job is done or the time is up, so call it again for every recording, best at least 500 ms before sending it.
+
+Optional query parameters: `model`, as above, and `seconds` (default 30, at most 120), the longest time to wait for the recording. The answer comes at once, with status 202: `{"warming": true}`, or `false` when no free peer can do it (clients up to 0.1.0 can't, and a client can turn it off with `warm_up = false`). These calls have a rate limit of their own, with the same numbers as the one for requests.
+
+With `[scheduling] keep_warm_secs` the server does the same after every short job, without being asked, at the price of about 60 watts per peer during that time.
 
 ### `GET /api/v1/transcriptions/{id}`
 
@@ -221,7 +229,7 @@ Unauthenticated liveness probe.
 ## Configuration reference
 
 * Server: [`config/server.example.toml`](config/server.example.toml), every option commented.
-* Client: [`config/client.example.toml`](config/client.example.toml). The only user settings are the update interval, whether to install development builds, and the notification tones (on or off, and separately for transcription jobs); everything else is written by the setup.
+* Client: [`config/client.example.toml`](config/client.example.toml). The only user settings are whether the server may wake the GPU ahead of a job, the update interval, whether to install development builds, and the notification tones (on or off, and separately for transcription jobs); everything else is written by the setup.
 
 ## Statistics and logs
 

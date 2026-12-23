@@ -77,6 +77,15 @@ VR_API int vr_engine_transcribe(
     char *              err,
     int                 err_len);
 
+/*
+ * Runs a few milliseconds of work on the model's device. Repeated, this gets a GPU out
+ * of its power saving state, or keeps it from entering it. The run has no influence on
+ * later transcriptions.
+ * Added without a new ABI version: clients look it up and do without it if missing.
+ * Returns 0 on success.
+ */
+VR_API int vr_engine_warm_up(vr_context * ctx, int n_threads);
+
 /* Language detected (or forced) during the last successful run, e.g. "de". */
 VR_API const char * vr_engine_last_language(vr_context * ctx);
 
