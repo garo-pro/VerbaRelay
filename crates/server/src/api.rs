@@ -23,12 +23,12 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -47,7 +47,9 @@ use crate::auth;
 use crate::db::JobRecord;
 use crate::formats::{FinalTranscript, OutputFormat};
 use crate::kept::{self, KeptJob};
-use crate::scheduler::{Job, JobEvent, JobHandle, PeerFilter};
+use crate::scheduler::{Job, JobEvent, JobHandle, PeerFilter, Timings};
+
+pub(crate) const SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
 
 /// `GET /api/v1/health`: liveness probe without details.
 pub async fn health(State(app): State<SharedState>) -> Json<serde_json::Value> {
@@ -298,6 +300,7 @@ pub(crate) async fn submit(
     created_at: i64,
     request: Submission,
 ) -> Result<(JobContext, JobHandle), ApiError> {
+    let received = started.elapsed();
     let Submission {
         data,
         file_name,
@@ -313,6 +316,7 @@ pub(crate) async fn submit(
         .await
         .map_err(ApiError::internal)?
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let decoded = started.elapsed() - received;
     let duration_ms = pcm.duration_ms();
 
     // Split long recordings across idle peers.
@@ -344,6 +348,8 @@ pub(crate) async fn submit(
         token_id,
         created_at,
         started,
+        received,
+        decoded,
         notices,
         override_rejected,
         guard,
@@ -447,6 +453,10 @@ pub(crate) struct JobContext {
     token_id: Uuid,
     created_at: i64,
     started: Instant,
+    /// How long the upload took, from the request's headers on.
+    received: Duration,
+    /// How long decoding the audio took.
+    decoded: Duration,
     notices: Vec<String>,
     override_rejected: bool,
     guard: ActiveJobGuard,
@@ -514,7 +524,8 @@ pub(crate) fn assemble(job: &Job, results: Vec<TranscriptResult>, notices: Vec<S
 }
 
 /// Waits for the job, records its statistics and releases the token's job slot.
-pub(crate) async fn wait_for(context: JobContext, handle: JobHandle) -> Result<FinalTranscript, String> {
+/// Also returns the `Server-Timing` header's value.
+pub(crate) async fn wait_for(context: JobContext, handle: JobHandle) -> Result<(FinalTranscript, HeaderValue), String> {
     let JobHandle { job, outcome, .. } = handle;
     // If the caller disconnects, this future is dropped and the job is cancelled.
     let cancel_on_drop = job.cancel.clone().drop_guard();
@@ -524,7 +535,31 @@ pub(crate) async fn wait_for(context: JobContext, handle: JobHandle) -> Result<F
     cancel_on_drop.disarm();
     let transcript = outcome.map(|results| assemble(&job, results, context.notices.clone()));
     context.finish(&job, &transcript);
-    transcript
+    let timing = server_timing(
+        context.received,
+        context.decoded,
+        job.timings(),
+        context.started.elapsed(),
+    );
+    transcript.map(|t| (t, timing))
+}
+
+/// Where the time of a request went, in milliseconds, for the `Server-Timing` header.
+fn server_timing(upload: Duration, decode: Duration, job: Timings, total: Duration) -> HeaderValue {
+    let entries = [
+        ("upload", upload),
+        ("decode", decode),
+        ("queue", job.queue),
+        ("network", job.network),
+        ("peer", job.peer),
+        ("engine", job.engine),
+        ("total", total),
+    ];
+    let text: Vec<String> = entries
+        .iter()
+        .map(|(name, time)| format!("{name};dur={:.1}", time.as_secs_f64() * 1000.0))
+        .collect();
+    HeaderValue::from_str(&text.join(", ")).expect("names and numbers are valid in a header")
 }
 
 /// Adds one `X-VerbaRelay-Notice` header per notice.
@@ -537,7 +572,7 @@ pub(crate) fn notice_headers(response: &mut Response, notices: &[String]) {
 }
 
 async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFormat) -> Result<Response, ApiError> {
-    let transcript = wait_for(context, handle)
+    let (transcript, timing) = wait_for(context, handle)
         .await
         .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e))?;
     let mut response = (
@@ -545,6 +580,7 @@ async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFor
         transcript.render(format),
     )
         .into_response();
+    response.headers_mut().insert(SERVER_TIMING, timing);
     if format != OutputFormat::Json {
         notice_headers(&mut response, &transcript.notices);
     }
@@ -856,6 +892,26 @@ mod tests {
         String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
     }
 
+    #[test]
+    fn server_timing_lists_every_stage() {
+        let job = Timings {
+            queue: Duration::from_micros(150),
+            network: Duration::from_millis(9),
+            peer: Duration::from_millis(1),
+            engine: Duration::from_millis(80),
+        };
+        let header = server_timing(
+            Duration::from_micros(400),
+            Duration::from_micros(700),
+            job,
+            Duration::from_micros(92_300),
+        );
+        assert_eq!(
+            header.to_str().unwrap(),
+            "upload;dur=0.4, decode;dur=0.7, queue;dur=0.1, network;dur=9.0, peer;dur=1.0, engine;dur=80.0, total;dur=92.3"
+        );
+    }
+
     #[tokio::test]
     async fn a_kept_job_is_found_only_with_its_own_token() {
         let (app, headers, token_id) = state_with_token("phone");
@@ -933,6 +989,8 @@ mod tests {
             token_id,
             created_at: crate::db::now(),
             started: Instant::now(),
+            received: Duration::ZERO,
+            decoded: Duration::ZERO,
             notices: vec!["a notice".into()],
             override_rejected: false,
             guard,
@@ -966,6 +1024,8 @@ mod tests {
             token_id,
             created_at: crate::db::now(),
             started: Instant::now(),
+            received: Duration::ZERO,
+            decoded: Duration::ZERO,
             notices: vec![],
             override_rejected: false,
             guard,

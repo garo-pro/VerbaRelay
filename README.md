@@ -172,6 +172,8 @@ With `stream=true` the response is an event stream: `queued`, `notice`, `assigne
 
 Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
 
+**Where the time went.** Answers that carry a transcript (not event streams and kept jobs) have a `Server-Timing` header, in milliseconds, also on the OpenAI compatible endpoints: `upload` (receiving the request), `decode` (the audio), `queue` (waiting for a free peer), `network` (between server and peer), `peer` (on the peer, around the engine; 0 for clients that don't report it yet), `engine` (the transcription) and `total`. For split recordings each is the longest of the parts.
+
 **Jobs that outlive the connection.** Normally a job stops when the caller disconnects. Send a `VerbaRelay-Job-Id` header with a UUID of your choosing and the job is kept instead: it runs to the end without anyone listening, and its result stays available for an hour after it ends. This is for phones, which hand the upload to their background transfer service and may lock the screen or leave the app before the transcript is done. Without `stream=true` the upload is answered right away with status 202 and the job's state; with `stream=true` it gets the event stream as usual. Sending the same id again (a retried upload) never starts a second job; another token can't use the id (409).
 
 ### `GET /api/v1/transcriptions/{id}`

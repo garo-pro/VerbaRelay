@@ -284,6 +284,40 @@ pub struct Job {
     events: mpsc::UnboundedSender<JobEvent>,
     outcome: Mutex<Option<oneshot::Sender<Outcome>>>,
     first_assigned: Mutex<Option<Instant>>,
+    timings: Mutex<Timings>,
+}
+
+/// Where the time of a job went. For a split recording, the longest of its parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timings {
+    /// Waiting for a free peer.
+    pub queue: Duration,
+    /// Between server and peer: from the offer to the result, without the peer's share.
+    pub network: Duration,
+    /// On the peer, around the engine. Older peers do not report it: it counts as network.
+    pub peer: Duration,
+    /// The transcription itself.
+    pub engine: Duration,
+}
+
+impl Timings {
+    fn of_part(queue: Duration, offered: Duration, result: &TranscriptResult) -> Self {
+        let engine = Duration::from_millis(result.processing_ms);
+        let peer = Duration::from_millis(result.peer_ms.unwrap_or(0)).saturating_sub(engine);
+        Self {
+            queue,
+            network: offered.saturating_sub(engine + peer),
+            peer,
+            engine,
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.queue = self.queue.max(other.queue);
+        self.network = self.network.max(other.network);
+        self.peer = self.peer.max(other.peer);
+        self.engine = self.engine.max(other.engine);
+    }
 }
 
 /// Handles the caller keeps for a submitted job.
@@ -330,6 +364,7 @@ impl Job {
             events: events_tx,
             outcome: Mutex::new(Some(outcome_tx)),
             first_assigned: Mutex::new(None),
+            timings: Mutex::new(Timings::default()),
         });
         JobHandle {
             job,
@@ -348,6 +383,10 @@ impl Job {
             .lock()
             .unwrap()
             .map(|t| t.duration_since(self.created))
+    }
+
+    pub fn timings(&self) -> Timings {
+        *self.timings.lock().unwrap()
     }
 
     fn mark_assigned(&self, part: usize, peer: &str) {
@@ -987,6 +1026,11 @@ impl Scheduler {
                 record.processing_ms = Some(result.processing_ms);
                 record.first_segment_ms = result.first_segment_ms;
                 let processing_ms = result.processing_ms;
+                let queue = offer_started.duration_since(job.created);
+                job.timings
+                    .lock()
+                    .unwrap()
+                    .include(Timings::of_part(queue, offer_started.elapsed(), &result));
                 // The caller first, the bookkeeping afterwards.
                 job.complete_part(item.part, result);
                 self.release(conn.id, &item);
@@ -1264,6 +1308,7 @@ mod tests {
                                 segments: vec![segment],
                                 processing_ms: 10,
                                 first_segment_ms: Some(5),
+                                peer_ms: Some(12),
                             };
                             let sealed = keys
                                 .seal_result(1, true, &serde_json::to_vec(&result).unwrap())
@@ -1629,6 +1674,29 @@ mod tests {
             .unwrap();
         // Reached the second offer: the job ran (and was failed on purpose).
         assert!(outcome.unwrap_err().contains("done testing"));
+    }
+
+    #[test]
+    fn timings_split_the_wait_for_a_peer() {
+        let ms = Duration::from_millis;
+        let mut result = TranscriptResult {
+            language: "de".into(),
+            segments: vec![],
+            processing_ms: 80,
+            first_segment_ms: None,
+            peer_ms: Some(85),
+        };
+        let part = Timings::of_part(ms(2), ms(100), &result);
+        assert_eq!((part.queue, part.network), (ms(2), ms(15)));
+        assert_eq!((part.peer, part.engine), (ms(5), ms(80)));
+
+        result.peer_ms = None;
+        let old_peer = Timings::of_part(ms(2), ms(100), &result);
+        assert_eq!((old_peer.network, old_peer.peer), (ms(20), ms(0)));
+
+        let mut total = part;
+        total.include(old_peer);
+        assert_eq!((total.network, total.peer), (ms(20), ms(5)));
     }
 
     /// A peer whose messages the test reads and answers itself.

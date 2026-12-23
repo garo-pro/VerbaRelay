@@ -20,6 +20,10 @@ pub struct TranscriptResult {
     pub processing_ms: u64,
     /// Time from receiving the last audio chunk to the first segment.
     pub first_segment_ms: Option<u64>,
+    /// Time from receiving the last audio chunk to sending this result. Peers up to
+    /// version 0.1.0 do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_ms: Option<u64>,
 }
 
 impl TranscriptResult {
@@ -47,6 +51,14 @@ pub fn count_words(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn results_of_older_peers_are_understood() {
+        let old = r#"{"language":"de","segments":[],"processing_ms":5,"first_segment_ms":null}"#;
+        let result: TranscriptResult = serde_json::from_str(old).unwrap();
+        assert_eq!(result.peer_ms, None);
+        assert_eq!(serde_json::to_string(&result).unwrap(), old);
+    }
 
     #[test]
     fn joins_and_counts() {

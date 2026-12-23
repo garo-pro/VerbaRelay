@@ -779,6 +779,7 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, backend
                         segments: output.segments,
                         processing_ms: output.processing_ms,
                         first_segment_ms,
+                        peer_ms: Some(audio_ready.elapsed().as_millis() as u64),
                     };
                     match serde_json::to_vec(&result)
                         .map_err(anyhow::Error::from)

@@ -196,10 +196,11 @@ async fn handle(
     if fields.stream {
         return Ok(stream_response(context, handle).into_response());
     }
-    let transcript = api::wait_for(context, handle)
+    let (transcript, timing) = api::wait_for(context, handle)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
     let mut response = render(&transcript, format, translate);
+    response.headers_mut().insert(api::SERVER_TIMING, timing);
     api::notice_headers(&mut response, &transcript.notices);
     Ok(response)
 }
