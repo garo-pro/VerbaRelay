@@ -190,6 +190,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
                     let result = match out {
                         Some(Outbound::Json(msg)) => send_json(&mut sink, &msg).await,
                         Some(Outbound::Binary(bytes)) => sink.send(Message::Binary(bytes.into())).await,
+                        Some(Outbound::Ping) => sink.send(Message::Ping(Vec::new().into())).await,
                         Some(Outbound::Close) | None => {
                             let _ = sink.close().await;
                             break;
@@ -288,6 +289,10 @@ fn handle_message(app: &SharedState, conn: &Arc<PeerConn>, msg: PeerMessage) {
             if let Err(e) = conn.handle_segment(job_id, seq, &sealed) {
                 warn!(peer = %conn.name, %job_id, "rejected segment: {e}");
             }
+            // Clients up to 0.1.0 use Nagle's algorithm: what follows this segment, often the
+            // result, waits for a TCP acknowledgement, which on its own is delayed by 40 ms.
+            // Anything sent back carries it right away.
+            let _ = conn.tx.try_send(Outbound::Ping);
         }
         PeerMessage::JobFinished { job_id, seq, sealed } => {
             if let Err(e) = conn.handle_finished(job_id, seq, &sealed) {

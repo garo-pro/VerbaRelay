@@ -5,7 +5,8 @@
 //! each item to the free peer with the highest transcription score:
 //!
 //! 1. it sends an offer and waits for the peer to accept ("are you there?"),
-//! 2. encrypts the audio for exactly this peer and streams it,
+//! 2. encrypts the audio for exactly this peer and streams it (a short recording goes
+//!    out right behind the offer, which saves a round trip to the peer),
 //! 3. forwards live segments and collects the final result,
 //! 4. retries on another peer if the peer declines, times out or disconnects.
 //!
@@ -39,6 +40,7 @@ const BUSY_COOLDOWN: Duration = Duration::from_secs(2);
 pub enum Outbound {
     Json(ServerMessage),
     Binary(Vec<u8>),
+    Ping,
     Close,
 }
 
@@ -103,12 +105,21 @@ impl PeerConn {
         }
     }
 
-    /// Sends an offer and waits for the answer.
-    async fn offer(&self, msg: ServerMessage, job_id: Uuid, timeout: Duration) -> Option<OfferAnswer> {
+    /// Sends an offer, directly followed by `audio` if given, and waits for the answer.
+    async fn offer(
+        &self,
+        offer: ServerMessage,
+        audio: Vec<Outbound>,
+        job_id: Uuid,
+        timeout: Duration,
+    ) -> Option<OfferAnswer> {
         let (tx, rx) = oneshot::channel();
         self.pending_offers.lock().unwrap().insert(job_id, tx);
         let answer = async {
-            self.tx.send(Outbound::Json(msg)).await.ok()?;
+            self.tx.send(Outbound::Json(offer)).await.ok()?;
+            for message in audio {
+                self.tx.send(message).await.ok()?;
+            }
             tokio::select! {
                 answer = rx => answer.ok(),
                 () = self.closed.cancelled() => None,
@@ -831,6 +842,15 @@ impl Scheduler {
         }
     }
 
+    fn peer_has_model(&self, peer_id: Uuid, model: Option<&ModelSpec>) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .peers
+            .get(&peer_id)
+            .is_some_and(|s| s.has_model(model))
+    }
+
     async fn run_item(self: Arc<Self>, item: Arc<WorkItem>, conn: Arc<PeerConn>) {
         let job = item.job.clone();
         let range = job.parts[item.part];
@@ -848,6 +868,31 @@ impl Scheduler {
             error: None,
         };
 
+        let mut transfer = match Transfer::open(&conn, wire_id) {
+            Ok(transfer) => transfer,
+            Err(e) => {
+                self.item_failed(&item, &conn, record, e.to_string(), true);
+                return;
+            }
+        };
+        // Audio that fits into one frame does not wait for the answer. A peer that declines
+        // skips it, and one without the model is going to decline.
+        let audio = &job.pcm[range.start_sample..range.end_sample];
+        let early =
+            std::mem::size_of_val(audio) <= AUDIO_CHUNK_SIZE && self.peer_has_model(conn.id, job.model.as_ref());
+        let early_audio = if early {
+            match transfer.messages(audio).collect() {
+                Ok(messages) => messages,
+                Err(e) => {
+                    conn.unregister(wire_id);
+                    self.item_failed(&item, &conn, record, e.to_string(), true);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         // 1. Offer: "are you there and free?"
         let offer_started = Instant::now();
         let offer = ServerMessage::Offer {
@@ -858,7 +903,7 @@ impl Scheduler {
             audio_ms: range.audio_ms(),
         };
         let timeout = Duration::from_secs(self.config.scheduling.offer_timeout_secs);
-        let answer = conn.offer(offer, wire_id, timeout).await;
+        let answer = conn.offer(offer, early_audio, wire_id, timeout).await;
         record.offer_ms = Some(offer_started.elapsed().as_millis() as u64);
 
         match answer {
@@ -866,6 +911,7 @@ impl Scheduler {
             Some(OfferAnswer { reason, .. }) => {
                 let reason = reason.unwrap_or_default();
                 debug!(peer = %conn.name, %reason, "offer declined");
+                conn.unregister(wire_id);
                 if reason == DECLINE_MODEL_MISSING {
                     if let Some(model) = &job.model {
                         self.mark_downloading(conn.id, &model.name);
@@ -879,13 +925,18 @@ impl Scheduler {
                 *item.last_error.lock().unwrap() = Some(format!("{} declined the job ({reason})", conn.name));
                 record.status = "declined";
                 record.error = Some(reason);
-                self.finish_record(&record);
+                self.finish_record(record);
                 self.release(conn.id, &item);
                 self.requeue(item);
                 return;
             }
             None => {
                 info!(peer = %conn.name, "peer did not answer the offer in time");
+                conn.unregister(wire_id);
+                // It may still accept: then it must not start, nor wait for audio.
+                let _ = conn
+                    .tx
+                    .try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
                 *item.last_error.lock().unwrap() = Some(format!("{} did not answer the offer in time", conn.name));
                 if job.peers.requires() {
                     // A slow answer is no refusal: ask the required peer again after a pause.
@@ -894,13 +945,14 @@ impl Scheduler {
                     item.tried.lock().unwrap().insert(conn.id);
                 }
                 record.status = "offer_timeout";
-                self.finish_record(&record);
+                self.finish_record(record);
                 self.release(conn.id, &item);
                 self.requeue(item);
                 return;
             }
         }
         if job.is_done() {
+            conn.unregister(wire_id);
             let _ = conn
                 .tx
                 .try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
@@ -911,7 +963,22 @@ impl Scheduler {
         info!(job = %job.id, part = item.part, peer = %conn.name, audio_ms = range.audio_ms(), "job part assigned");
 
         // 2. Encrypt the audio for this peer and stream it.
-        let outcome = self.transfer_and_wait(&item, &conn, wire_id, range, &mut record).await;
+        let sent = if early {
+            record.transfer_ms = Some(0);
+            Ok(())
+        } else {
+            let transfer_started = Instant::now();
+            let sent = Self::send_audio(&job, &conn, &transfer, audio).await;
+            record.transfer_ms = Some(transfer_started.elapsed().as_millis() as u64);
+            sent
+        };
+        let outcome = match sent {
+            Ok(()) => {
+                self.wait_for_result(&item, &conn, wire_id, range, &mut transfer.events)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
 
         conn.unregister(wire_id);
         match outcome {
@@ -919,104 +986,81 @@ impl Scheduler {
                 record.status = "done";
                 record.processing_ms = Some(result.processing_ms);
                 record.first_segment_ms = result.first_segment_ms;
-                self.finish_record(&record);
+                let processing_ms = result.processing_ms;
+                // The caller first, the bookkeeping afterwards.
+                job.complete_part(item.part, result);
+                self.release(conn.id, &item);
+                self.finish_record(record);
                 self.update_score_from_job(
                     conn.id,
                     job.model.as_ref().map(|m| m.name.as_str()),
                     range.audio_ms(),
-                    result.processing_ms,
+                    processing_ms,
                 );
-                job.complete_part(item.part, result);
-                self.release(conn.id, &item);
             }
             Err(ItemFailure::Cancelled) => {
                 record.status = "cancelled";
-                self.finish_record(&record);
+                self.finish_record(record);
                 self.release(conn.id, &item);
             }
             Err(ItemFailure::Failed { error, retryable }) => {
-                warn!(job = %job.id, part = item.part, peer = %conn.name, %error, retryable, "job part failed");
-                record.error = Some(error.clone());
-                self.finish_record(&record);
-                let attempts = item.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                let retry = retryable && attempts < self.config.scheduling.max_attempts;
-                // A required peer gets its retries too; others move on to the next peer.
-                if !(retry && job.peers.requires()) {
-                    item.tried.lock().unwrap().insert(conn.id);
-                }
-                *item.last_error.lock().unwrap() = Some(format!("{} failed: {error}", conn.name));
-                self.release(conn.id, &item);
-                if retry {
-                    self.requeue(item);
-                } else {
-                    job.fail(format!("transcription failed: {error}"));
-                }
+                self.item_failed(&item, &conn, record, error, retryable);
             }
         }
     }
 
-    async fn transfer_and_wait(
+    /// Hands a failed item to another attempt, or fails its job.
+    fn item_failed(
         &self,
-        item: &WorkItem,
-        conn: &Arc<PeerConn>,
-        wire_id: Uuid,
-        range: PartRange,
-        record: &mut PartRecord,
-    ) -> Result<TranscriptResult, ItemFailure> {
+        item: &Arc<WorkItem>,
+        conn: &PeerConn,
+        mut record: PartRecord,
+        error: String,
+        retryable: bool,
+    ) {
         let job = &item.job;
-        let (ephemeral, keys) = crypto::create_session(conn.public_key, wire_id).map_err(|e| ItemFailure::Failed {
-            error: e.to_string(),
-            retryable: true,
-        })?;
-        let keys = Arc::new(keys);
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-        conn.register(
-            wire_id,
-            Arc::new(ActiveJob {
-                keys: keys.clone(),
-                last_seq: Mutex::new(None),
-                events: events_tx,
-            }),
-        );
+        warn!(job = %job.id, part = item.part, peer = %conn.name, %error, retryable, "job part failed");
+        record.error = Some(error.clone());
+        self.finish_record(record);
+        let attempts = item.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let retry = retryable && attempts < self.config.scheduling.max_attempts;
+        // A required peer gets its retries too; others move on to the next peer.
+        if !(retry && job.peers.requires()) {
+            item.tried.lock().unwrap().insert(conn.id);
+        }
+        *item.last_error.lock().unwrap() = Some(format!("{} failed: {error}", conn.name));
+        self.release(conn.id, item);
+        if retry {
+            self.requeue(item.clone());
+        } else {
+            job.fail(format!("transcription failed: {error}"));
+        }
+    }
 
-        let transfer_started = Instant::now();
-        let bytes = zeroize::Zeroizing::new(pcm_to_bytes(&job.pcm[range.start_sample..range.end_sample]));
-        let chunks: Vec<&[u8]> = bytes.chunks(AUDIO_CHUNK_SIZE).collect();
-        let chunk_count = chunks.len() as u32;
-        let header = ServerMessage::Audio {
-            job_id: wire_id,
-            ephemeral_public_key: crypto::encode_key(&ephemeral),
-            chunk_count,
-            sample_count: (range.end_sample - range.start_sample) as u64,
-        };
-        let disconnected = || ItemFailure::Failed {
-            error: "peer disconnected".into(),
-            retryable: true,
-        };
-        conn.tx.send(Outbound::Json(header)).await.map_err(|_| disconnected())?;
-        for (seq, chunk) in chunks.iter().enumerate() {
-            let last = seq + 1 == chunks.len();
-            let ciphertext = keys
-                .seal_audio(seq as u32, last, chunk)
-                .map_err(|e| ItemFailure::Failed {
-                    error: e.to_string(),
-                    retryable: true,
-                })?;
-            let frame = AudioChunk {
-                job_id: wire_id,
-                seq: seq as u32,
-                last,
-                ciphertext,
-            }
-            .encode();
+    /// Streams the audio of an accepted job.
+    async fn send_audio(job: &Job, conn: &PeerConn, transfer: &Transfer, audio: &[i16]) -> Result<(), ItemFailure> {
+        for message in transfer.messages(audio) {
+            let message = message.map_err(|e| ItemFailure::Failed {
+                error: e.to_string(),
+                retryable: true,
+            })?;
             tokio::select! {
-                sent = conn.tx.send(Outbound::Binary(frame)) => sent.map_err(|_| disconnected())?,
+                sent = conn.tx.send(message) => sent.map_err(|_| ItemFailure::disconnected())?,
                 () = job.cancel.cancelled() => return Err(ItemFailure::Cancelled),
             }
         }
-        drop(bytes);
-        record.transfer_ms = Some(transfer_started.elapsed().as_millis() as u64);
+        Ok(())
+    }
 
+    async fn wait_for_result(
+        &self,
+        item: &WorkItem,
+        conn: &PeerConn,
+        wire_id: Uuid,
+        range: PartRange,
+        events: &mut mpsc::UnboundedReceiver<PartEvent>,
+    ) -> Result<TranscriptResult, ItemFailure> {
+        let job = &item.job;
         // 3. Wait for live segments and the result.
         let limit = Duration::from_secs_f64(
             (range.audio_ms() as f64 / 1000.0 * self.config.scheduling.job_timeout_factor).max(120.0),
@@ -1024,13 +1068,13 @@ impl Scheduler {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
             tokio::select! {
-                event = events_rx.recv() => match event {
+                event = events.recv() => match event {
                     Some(PartEvent::Segment(segment)) => job.emit_segment(item.part, segment),
                     Some(PartEvent::Finished(result)) => return Ok(result),
                     Some(PartEvent::Failed { error, retryable }) => return Err(ItemFailure::Failed { error, retryable }),
-                    None => return Err(disconnected()),
+                    None => return Err(ItemFailure::disconnected()),
                 },
-                () = conn.closed.cancelled() => return Err(disconnected()),
+                () = conn.closed.cancelled() => return Err(ItemFailure::disconnected()),
                 () = job.cancel.cancelled() => {
                     let _ = conn.tx.try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
                     return Err(ItemFailure::Cancelled);
@@ -1046,16 +1090,84 @@ impl Scheduler {
         }
     }
 
-    fn finish_record(&self, record: &PartRecord) {
-        if let Err(e) = self.db.record_part(record) {
-            warn!("storing job part statistics failed: {e:#}");
-        }
+    /// Stores the statistics of a part without making anybody wait for the disk.
+    fn finish_record(&self, record: PartRecord) {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = db.record_part(&record) {
+                warn!("storing job part statistics failed: {e:#}");
+            }
+        });
+    }
+}
+
+/// The encrypted channel for one item, registered with the peer's connection.
+struct Transfer {
+    wire_id: Uuid,
+    ephemeral: [u8; 32],
+    keys: Arc<SessionKeys>,
+    events: mpsc::UnboundedReceiver<PartEvent>,
+}
+
+impl Transfer {
+    fn open(conn: &PeerConn, wire_id: Uuid) -> Result<Self, crypto::CryptoError> {
+        let (ephemeral, keys) = crypto::create_session(conn.public_key, wire_id)?;
+        let keys = Arc::new(keys);
+        let (events_tx, events) = mpsc::unbounded_channel();
+        conn.register(
+            wire_id,
+            Arc::new(ActiveJob {
+                keys: keys.clone(),
+                last_seq: Mutex::new(None),
+                events: events_tx,
+            }),
+        );
+        Ok(Self {
+            wire_id,
+            ephemeral,
+            keys,
+            events,
+        })
+    }
+
+    /// The header and the encrypted chunks, each sealed when it is asked for.
+    fn messages<'a>(&'a self, audio: &'a [i16]) -> impl Iterator<Item = Result<Outbound, crypto::CryptoError>> + 'a {
+        let chunks = audio.chunks(AUDIO_CHUNK_SIZE / size_of::<i16>());
+        let count = chunks.len();
+        let header = Outbound::Json(ServerMessage::Audio {
+            job_id: self.wire_id,
+            ephemeral_public_key: crypto::encode_key(&self.ephemeral),
+            chunk_count: count as u32,
+            sample_count: audio.len() as u64,
+        });
+        let frames = chunks.enumerate().map(move |(seq, chunk)| {
+            let last = seq + 1 == count;
+            let plain = zeroize::Zeroizing::new(pcm_to_bytes(chunk));
+            let ciphertext = self.keys.seal_audio(seq as u32, last, &plain)?;
+            let frame = AudioChunk {
+                job_id: self.wire_id,
+                seq: seq as u32,
+                last,
+                ciphertext,
+            };
+            Ok(Outbound::Binary(frame.encode()))
+        });
+        std::iter::once(Ok(header)).chain(frames)
     }
 }
 
 enum ItemFailure {
     Cancelled,
     Failed { error: String, retryable: bool },
+}
+
+impl ItemFailure {
+    fn disconnected() -> Self {
+        Self::Failed {
+            error: "peer disconnected".into(),
+            retryable: true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1517,6 +1629,100 @@ mod tests {
             .unwrap();
         // Reached the second offer: the job ran (and was failed on purpose).
         assert!(outcome.unwrap_err().contains("done testing"));
+    }
+
+    /// A peer whose messages the test reads and answers itself.
+    fn manual_peer(scheduler: &Arc<Scheduler>, name: &str, score: f64) -> (Arc<PeerConn>, mpsc::Receiver<Outbound>) {
+        let (tx, rx) = mpsc::channel(64);
+        let conn = Arc::new(PeerConn::new(
+            Uuid::new_v4(),
+            name.into(),
+            PeerKeypair::generate().public_bytes(),
+            tx,
+        ));
+        scheduler.add_peer(
+            conn.clone(),
+            device(),
+            vec!["tiny".into()],
+            false,
+            Some(score),
+            Some("tiny".into()),
+        );
+        (conn, rx)
+    }
+
+    async fn next(rx: &mut mpsc::Receiver<Outbound>) -> Outbound {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a message in time")
+            .expect("an open connection")
+    }
+
+    fn tiny_job(samples: usize) -> JobHandle {
+        Job::create(
+            verbarelay_protocol::models::find("tiny"),
+            None,
+            false,
+            vec![1; samples],
+            &[],
+            PeerFilter::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn short_audio_follows_the_offer_and_long_audio_waits_for_the_answer() {
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        tokio::spawn(scheduler.clone().run());
+        let (_conn, mut rx) = manual_peer(&scheduler, "quiet", 1.0);
+
+        let short = tiny_job(16_000);
+        scheduler.submit(short.job.clone());
+        assert!(matches!(
+            next(&mut rx).await,
+            Outbound::Json(ServerMessage::Offer { .. })
+        ));
+        assert!(matches!(
+            next(&mut rx).await,
+            Outbound::Json(ServerMessage::Audio { .. })
+        ));
+        assert!(matches!(next(&mut rx).await, Outbound::Binary(_)));
+        short.job.fail("enough".into());
+        drop((rx, short));
+
+        let (_conn, mut rx) = manual_peer(&scheduler, "quiet too", 2.0);
+        let long = tiny_job(AUDIO_CHUNK_SIZE / 2 + 1);
+        scheduler.submit(long.job.clone());
+        assert!(matches!(
+            next(&mut rx).await,
+            Outbound::Json(ServerMessage::Offer { .. })
+        ));
+        assert!(rx.try_recv().is_err(), "no audio before the peer accepted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "no audio before the peer accepted");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_misses_the_offer_timeout_is_told_to_drop_the_job() {
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        tokio::spawn(scheduler.clone().run());
+        let (conn, mut rx) = manual_peer(&scheduler, "asleep", 50.0);
+        let (_other, _) = spawn_fake_peer(&scheduler, 1.0, true);
+
+        let handle = tiny_job(16_000);
+        scheduler.submit(handle.job.clone());
+        let Outbound::Json(ServerMessage::Offer { job_id: offered, .. }) = next(&mut rx).await else {
+            panic!("expected an offer");
+        };
+        // Audio header and audio.
+        next(&mut rx).await;
+        next(&mut rx).await;
+        let Outbound::Json(ServerMessage::Cancel { job_id }) = next(&mut rx).await else {
+            panic!("expected a cancellation");
+        };
+        assert_eq!(job_id, offered);
+        assert!(conn.active.lock().unwrap().is_empty());
+        let results = handle.outcome.await.unwrap().unwrap();
+        assert_eq!(results[0].segments[0].text, "16000", "the next peer did the job");
     }
 
     #[tokio::test]

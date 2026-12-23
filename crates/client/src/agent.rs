@@ -302,7 +302,9 @@ impl Agent {
         let connect = tokio_tungstenite::connect_async_tls_with_config(
             request,
             Some(ws_config),
-            false,
+            // Without Nagle's algorithm: the result follows the last segment at once, and
+            // would otherwise wait until the server's side acknowledged that segment.
+            true,
             Some(tokio_tungstenite::Connector::Rustls(tls)),
         );
         let (socket, _) = match tokio::time::timeout(Duration::from_secs(30), connect).await {

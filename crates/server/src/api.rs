@@ -478,9 +478,13 @@ impl JobContext {
             Ok(t) => info!(job = %job.id, words = t.words, total_ms, language = %t.language, "job finished"),
             Err(e) => warn!(job = %job.id, error = %e, "job failed"),
         }
-        if let Err(e) = self.app.db.record_job(&record) {
-            warn!("storing job statistics failed: {e:#}");
-        }
+        // The answer does not wait for the disk.
+        let db = self.app.db.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = db.record_job(&record) {
+                warn!("storing job statistics failed: {e:#}");
+            }
+        });
     }
 }
 
