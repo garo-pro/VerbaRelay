@@ -20,7 +20,7 @@ option(VR_VULKAN "Build the Vulkan backend module" OFF)
 option(VR_CUDA "Build the CUDA backend module" OFF)
 option(VR_CPU_ALL_VARIANTS "Build one CPU module per microarchitecture (picked at runtime)" ON)
 set(VR_WHISPER_CPP_TAG "v1.9.5" CACHE STRING "whisper.cpp git tag to build")
-set(VR_WHISPER_CPP_SOURCE_DIR "" CACHE PATH "Use a local whisper.cpp checkout instead of downloading one")
+set(VR_WHISPER_CPP_SOURCE_DIR "" CACHE PATH "Use a local whisper.cpp checkout as it is (without our patch) instead of downloading one")
 
 # Shared libraries with every backend as a runtime-loadable module.
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
@@ -57,6 +57,12 @@ else()
         GIT_REPOSITORY https://github.com/ggml-org/whisper.cpp.git
         GIT_TAG        ${VR_WHISPER_CPP_TAG}
         GIT_SHALLOW    TRUE
+        # The patch has LF line endings, so the checkout needs them on Windows too.
+        GIT_CONFIG     core.autocrlf=false
+        # Faster short transcriptions with the same text, see the top of the patch.
+        # Starts from a clean file, so it can run again on an existing checkout.
+        PATCH_COMMAND  git checkout -- src/whisper.cpp
+        COMMAND        git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/whisper-latency.patch"
         EXCLUDE_FROM_ALL
     )
     FetchContent_MakeAvailable(whisper_cpp)

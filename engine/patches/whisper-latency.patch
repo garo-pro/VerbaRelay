@@ -1,0 +1,386 @@
+Takes waiting out of short transcriptions without changing their text.
+
+* Language detection runs the encoder on the start of the recording, and whisper_full
+  then ran it again on the same audio. The first window now uses that result. The size
+  of the audio context is set before the detection, which used the one of the previous
+  call (a warm-up) before.
+* Sampling computes exp() for the whole vocabulary with SSE2, no longer sorts it for a
+  result nobody read, draws tokens without building a table of all of them, and does
+  not start threads for every token where the vectorized code is used.
+* The logits of all beams are read from the device at once.
+* The mel filters skip the bins that are zero.
+
+Made for whisper.cpp v1.9.5. After changing VR_WHISPER_CPP_TAG, check that it still
+applies; drop the parts that upstream has solved.
+
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+index 1675f33..c71ff5e 100644
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -40,6 +40,10 @@
+ #include <thread>
+ #include <vector>
+ 
++#if defined(__SSE2__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
++
+ #ifdef _MSC_VER
+ #include <codecvt>
+ #endif
+@@ -3010,11 +3014,18 @@ static bool whisper_decode_internal(
+     }
+ 
+     logits_out.resize(n_tokens*n_vocab);
+-    for (int i = 0; i < n_tokens; i++) {
++    // neighbouring rows in one read: each read waits for the device
++    for (int i = 0; i < n_tokens; ) {
+         if (batch.logits[i] == 0) {
++            i++;
+             continue;
+         }
+-        ggml_backend_tensor_get(logits, logits_out.data() + (n_vocab*i), sizeof(float)*(n_vocab*i), sizeof(float)*n_vocab);
++        int n_rows = 1;
++        while (i + n_rows < n_tokens && batch.logits[i + n_rows] != 0) {
++            n_rows++;
++        }
++        ggml_backend_tensor_get(logits, logits_out.data() + (n_vocab*i), sizeof(float)*(n_vocab*i), sizeof(float)*n_vocab*n_rows);
++        i += n_rows;
+     }
+ 
+     if (batch.n_tokens > 1) {
+@@ -3176,6 +3187,17 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
+     // make sure n_fft == 1 + (WHISPER_N_FFT / 2), bin_0 to bin_nyquist
+     assert(n_fft == 1 + (frame_size / 2));
+ 
++    // the filters are triangles that cover a few bins each: skip the zeros around them
++    std::vector<std::pair<int, int>> bins(mel.n_mel);
++    for (int j = 0; j < mel.n_mel; j++) {
++        int first = 0;
++        int last  = n_fft;
++        while (first < last && filters.data[j * n_fft + first]    == 0.0f) { first++; }
++        while (last > first && filters.data[j * n_fft + last - 1] == 0.0f) { last--; }
++        // whole groups of four, as in the loop below
++        bins[j] = { first/4*4, std::min(n_fft, (last + 3)/4*4) };
++    }
++
+     // calculate FFT only when fft_in are not all zero
+     for (; i < std::min(n_samples / frame_step + 1, mel.n_len); i += n_threads) {
+         const int offset = i * frame_step;
+@@ -3203,8 +3225,9 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
+         for (int j = 0; j < mel.n_mel; j++) {
+             double sum = 0.0;
+             // unroll loop (suggested by GH user @lunixbochs)
+-            int k = 0;
+-            for (k = 0; k < n_fft - 3; k += 4) {
++            int k = bins[j].first;
++            const int k_end = bins[j].second;
++            for (; k < k_end - 3; k += 4) {
+                 sum +=
+                         fft_out[k + 0] * filters.data[j * n_fft + k + 0] +
+                         fft_out[k + 1] * filters.data[j * n_fft + k + 1] +
+@@ -3212,7 +3235,7 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
+                         fft_out[k + 3] * filters.data[j * n_fft + k + 3];
+             }
+             // handle n_fft remainder
+-            for (; k < n_fft; k++) {
++            for (; k < k_end; k++) {
+                 sum += fft_out[k] * filters.data[j * n_fft + k];
+             }
+             sum = log10(std::max(sum, 1e-10));
+@@ -6295,25 +6318,87 @@ static const std::vector<std::string> non_speech_tokens = {
+     "♪♪♪","♩", "♪", "♫", "♬", "♭", "♮", "♯"
+ };
+ 
++#if defined(__SSE2__) || defined(_M_X64)
++#define WHISPER_SOFTMAX_SSE2
++// starting threads for every token takes longer than the vectorized work itself
++#define WHISPER_SAMPLE_THREADS(n_threads, n_decoders) 1
++
++// exp(x) for x <= 0, accurate to about 1e-7; 0 below -87 (and for -INFINITY)
++static inline __m128 whisper_exp_ps(__m128 x) {
++    const __m128 in_range = _mm_cmpge_ps(x, _mm_set1_ps(-87.0f));
++    x = _mm_max_ps(x, _mm_set1_ps(-87.0f));
++    const __m128i n  = _mm_cvtps_epi32(_mm_mul_ps(x, _mm_set1_ps(1.44269504f)));
++    const __m128  nf = _mm_cvtepi32_ps(n);
++    __m128 r = _mm_sub_ps(x, _mm_mul_ps(nf, _mm_set1_ps(0.693359375f)));
++    r = _mm_add_ps(r, _mm_mul_ps(nf, _mm_set1_ps(2.12194440e-4f)));
++    __m128 y = _mm_set1_ps(1.9875691500e-4f);
++    y = _mm_add_ps(_mm_mul_ps(y, r), _mm_set1_ps(1.3981999507e-3f));
++    y = _mm_add_ps(_mm_mul_ps(y, r), _mm_set1_ps(8.3334519073e-3f));
++    y = _mm_add_ps(_mm_mul_ps(y, r), _mm_set1_ps(4.1665795894e-2f));
++    y = _mm_add_ps(_mm_mul_ps(y, r), _mm_set1_ps(1.6666665459e-1f));
++    y = _mm_add_ps(_mm_mul_ps(y, r), _mm_set1_ps(5.0000001201e-1f));
++    y = _mm_mul_ps(_mm_mul_ps(y, r), r);
++    y = _mm_add_ps(_mm_add_ps(y, r), _mm_set1_ps(1.0f));
++    y = _mm_mul_ps(y, _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(n, _mm_set1_epi32(127)), 23)));
++    return _mm_and_ps(y, in_range);
++}
++#else
++#define WHISPER_SAMPLE_THREADS(n_threads, n_decoders) std::min(n_threads, n_decoders)
++#endif
++
++static float whisper_max(const float * x, int n) {
++    float result = -INFINITY;
++    int i = 0;
++#ifdef WHISPER_SOFTMAX_SSE2
++    __m128 m = _mm_set1_ps(-INFINITY);
++    for (; i + 4 <= n; i += 4) {
++        m = _mm_max_ps(m, _mm_loadu_ps(x + i));
++    }
++    float lanes[4];
++    _mm_storeu_ps(lanes, m);
++    result = std::max(std::max(lanes[0], lanes[1]), std::max(lanes[2], lanes[3]));
++#endif
++    for (; i < n; ++i) {
++        result = std::max(result, x[i]);
++    }
++    return result;
++}
++
++// sum of exp(x[i] - x_max); entries of -INFINITY count as 0
++static float whisper_sum_exp(const float * x, int n, float x_max) {
++    float result = 0.0f;
++    int i = 0;
++#ifdef WHISPER_SOFTMAX_SSE2
++    __m128 sum = _mm_setzero_ps();
++    for (; i + 4 <= n; i += 4) {
++        sum = _mm_add_ps(sum, whisper_exp_ps(_mm_sub_ps(_mm_loadu_ps(x + i), _mm_set1_ps(x_max))));
++    }
++    float lanes[4];
++    _mm_storeu_ps(lanes, sum);
++    result = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
++#endif
++    for (; i < n; ++i) {
++        if (x[i] > -INFINITY) {
++            result += expf(x[i] - x_max);
++        }
++    }
++    return result;
++}
++
+ static void whisper_compute_logprobs(
+                 const std::vector<float> & logits,
+                               const int    n_logits,
+                       std::vector<float> & logprobs) {
+-    const float logit_max = *std::max_element(logits.begin(), logits.end());
+-    float logsumexp = 0.0f;
+-    for (int i = 0; i < n_logits; ++i) {
+-        if (logits[i] > -INFINITY) {
+-            logsumexp += expf(logits[i] - logit_max);
+-        }
++    const float logit_max = whisper_max(logits.data(), n_logits);
++    if (logit_max == -INFINITY) {
++        std::fill(logprobs.begin(), logprobs.begin() + n_logits, -INFINITY);
++        return;
+     }
+-    logsumexp = logf(logsumexp) + logit_max;
++    const float logsumexp = logf(whisper_sum_exp(logits.data(), n_logits, logit_max)) + logit_max;
+ 
++    // stays -INFINITY for suppressed tokens
+     for (int i = 0; i < n_logits; ++i) {
+-        if (logits[i] > -INFINITY) {
+-            logprobs[i] = logits[i] - logsumexp;
+-        } else {
+-            logprobs[i] = -INFINITY;
+-        }
++        logprobs[i] = logits[i] - logsumexp;
+     }
+ }
+ 
+@@ -6322,12 +6407,15 @@ static void whisper_compute_probs(
+                   const int    n_logits,
+     const std::vector<float> & logprobs,
+           std::vector<float> & probs)     {
+-    for (int i = 0; i < n_logits; ++i) {
+-        if (logits[i] == -INFINITY) {
+-            probs[i] = 0.0f;
+-        } else {
+-            probs[i] = expf(logprobs[i]);
+-        }
++    int i = 0;
++#ifdef WHISPER_SOFTMAX_SSE2
++    for (; i + 4 <= n_logits; i += 4) {
++        const __m128 keep = _mm_cmpgt_ps(_mm_loadu_ps(logits.data() + i), _mm_set1_ps(-INFINITY));
++        _mm_storeu_ps(probs.data() + i, _mm_and_ps(keep, whisper_exp_ps(_mm_loadu_ps(logprobs.data() + i))));
++    }
++#endif
++    for (; i < n_logits; ++i) {
++        probs[i] = logits[i] == -INFINITY ? 0.0f : expf(logprobs[i]);
+     }
+ }
+ 
+@@ -6506,19 +6594,15 @@ static void whisper_process_logits(
+             // logsumexp over timestamps
+             float timestamp_logprob = -INFINITY;
+             {
+-                float logsumexp = 0.0f;
+-                const float logprob_max = *std::max_element(logprobs.begin() + vocab.token_beg, logprobs.end());
+-                for (int i = vocab.token_beg; i < n_logits; ++i) {
+-                    if (logprobs[i] > -INFINITY) {
+-                        logsumexp += expf(logprobs[i] - logprob_max);
+-                    }
+-                }
++                const int   n_timestamps = n_logits - vocab.token_beg;
++                const float logprob_max  = whisper_max(logprobs.data() + vocab.token_beg, n_timestamps);
++                const float logsumexp    = logprob_max > -INFINITY ? whisper_sum_exp(logprobs.data() + vocab.token_beg, n_timestamps, logprob_max) : 0.0f;
+                 if (logsumexp > 0.0f) {
+                     timestamp_logprob = logf(logsumexp) + logprob_max;
+                 }
+             }
+ 
+-            const float max_text_token_logprob = *std::max_element(logprobs.begin(), logprobs.begin() + vocab.token_beg);
++            const float max_text_token_logprob = whisper_max(logprobs.data(), vocab.token_beg);
+ 
+             //WHISPER_LOG_INFO("timestamp_logprob=%f max_text_token_logprob=%f\n", timestamp_logprob, max_text_token_logprob);
+ 
+@@ -6691,29 +6775,10 @@ static std::vector<whisper_token_data> whisper_sample_token_topk(
+     const auto & vocab = ctx.vocab;
+ 
+     const auto & probs    = decoder.probs;
+-    const auto & logits   = decoder.logits;
+     const auto & logprobs = decoder.logprobs;
+ 
+     const int n_logits = vocab.n_vocab;
+ 
+-    auto & logits_id = decoder.logits_id;
+-
+-    logits_id.resize(n_logits);
+-    for (int i = 0; i < n_logits; ++i) {
+-        logits_id[i].first = logits[i];
+-        logits_id[i].second = i;
+-    }
+-
+-    {
+-        using pair_type = std::remove_reference<decltype(logits_id)>::type::value_type;
+-        std::partial_sort(
+-                logits_id.begin(),
+-                logits_id.begin() + k, logits_id.end(),
+-                [](const pair_type & a, const pair_type & b) {
+-            return a.first > b.first;
+-        });
+-    }
+-
+     std::vector<whisper_token_data> result;
+     result.reserve(k);
+ 
+@@ -6742,10 +6807,49 @@ static std::vector<whisper_token_data> whisper_sample_token_topk(
+         ptsum = sum_ts;
+     }
+ 
+-    std::discrete_distribution<> dist(probs.begin(), probs.end());
++    // draws like std::discrete_distribution, which would first build a table of all tokens
++    constexpr int block = 256;
++    double block_ends[1024];
++    GGML_ASSERT(n_logits <= block*1024);
++    int    n_blocks = 0;
++    double total    = 0.0;
++    for (int i = 0; i < n_logits; i += block) {
++        double lanes[4] = { 0.0, 0.0, 0.0, 0.0 };
++        const int end = std::min(i + block, n_logits);
++        int l = i;
++        for (; l + 4 <= end; l += 4) {
++            lanes[0] += probs[l + 0];
++            lanes[1] += probs[l + 1];
++            lanes[2] += probs[l + 2];
++            lanes[3] += probs[l + 3];
++        }
++        for (; l < end; ++l) {
++            lanes[0] += probs[l];
++        }
++        total += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
++        block_ends[n_blocks++] = total;
++    }
++
++    const auto draw = [&]() {
++        const double u = std::generate_canonical<double, 53>(decoder.rng)*total;
++        const int    b = std::min<int>(std::upper_bound(block_ends, block_ends + n_blocks, u) - block_ends, n_blocks - 1);
++        const int  end = std::min((b + 1)*block, n_logits);
++        double     sum = b > 0 ? block_ends[b - 1] : 0.0;
++        int       last = b*block;
++        for (int i = b*block; i < end; ++i) {
++            if (probs[i] > 0.0f) {
++                sum += probs[i];
++                last = i;
++                if (u < sum) {
++                    break;
++                }
++            }
++        }
++        return last;
++    };
+ 
+     for (int i = 0; i < k; ++i) {
+-        const auto id = dist(decoder.rng);
++        const auto id = draw();
+         //printf("XXX %d %d %f %f %f %f\n", id, tid, probs[id], logprobs[id], pt, ptsum);
+ 
+         result.push_back({ id, tid, probs[id], logprobs[id], pt, ptsum, -1, -1, -1, 0.0f, });
+@@ -6989,6 +7093,16 @@ int whisper_full_with_state(
+         }
+     }
+ 
++    // set before the language detection, which would otherwise use the value of the previous call
++    if (params.audio_ctx > whisper_n_audio_ctx(ctx)) {
++        WHISPER_LOG_ERROR("%s: audio_ctx is larger than the maximum allowed (%d > %d)\n", __func__, params.audio_ctx, whisper_n_audio_ctx(ctx));
++        return -5;
++    }
++    state->exp_n_audio_ctx = params.audio_ctx;
++
++    // the language detection encodes the start of the audio; the first window can use that
++    bool encoded_start = false;
++
+     // auto-detect language if not specified
+     if (params.language == nullptr || strlen(params.language) == 0 || strcmp(params.language, "auto") == 0 || params.detect_language) {
+         std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+@@ -7007,6 +7121,7 @@ int whisper_full_with_state(
+         }
+         state->lang_id = lang_id;
+         params.language = whisper_lang_str(lang_id);
++        encoded_start = true;
+ 
+         WHISPER_LOG_INFO("%s: auto-detected language: %s (p = %f)\n", __func__, params.language, probs[whisper_lang_id(params.language)]);
+         if (params.detect_language) {
+@@ -7138,13 +7253,6 @@ int whisper_full_with_state(
+         }
+     }
+ 
+-    // overwrite audio_ctx, max allowed is hparams.n_audio_ctx
+-    if (params.audio_ctx > whisper_n_audio_ctx(ctx)) {
+-        WHISPER_LOG_ERROR("%s: audio_ctx is larger than the maximum allowed (%d > %d)\n", __func__, params.audio_ctx, whisper_n_audio_ctx(ctx));
+-        return -5;
+-    }
+-    state->exp_n_audio_ctx = params.audio_ctx;
+-
+     // these tokens determine the task that will be performed
+     std::vector<whisper_token> prompt_init = { whisper_token_sot(ctx), };
+ 
+@@ -7212,7 +7320,9 @@ int whisper_full_with_state(
+         }
+ 
+         // encode audio features starting at offset seek
+-        if (!whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
++        const bool reuse_encoded = encoded_start && seek == 0;
++        encoded_start = false;
++        if (!reuse_encoded && !whisper_encode_internal(*ctx, *state, seek, params.n_threads, params.abort_callback, params.abort_callback_user_data)) {
+             WHISPER_LOG_ERROR("%s: failed to encode\n", __func__);
+             return -6;
+         }
+@@ -7429,7 +7539,7 @@ int whisper_full_with_state(
+                         }
+                     };
+ 
+-                    const int n_threads = std::min(params.n_threads, n_decoders_cur);
++                    const int n_threads = WHISPER_SAMPLE_THREADS(params.n_threads, n_decoders_cur);
+ 
+                     if (n_threads == 1) {
+                         process();
+@@ -7679,7 +7789,7 @@ int whisper_full_with_state(
+                             }
+                         };
+ 
+-                        const int n_threads = std::min(params.n_threads, n_decoders_cur);
++                        const int n_threads = WHISPER_SAMPLE_THREADS(params.n_threads, n_decoders_cur);
+ 
+                         if (n_threads == 1) {
+                             process();
