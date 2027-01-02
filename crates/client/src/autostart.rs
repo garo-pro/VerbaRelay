@@ -7,6 +7,7 @@
 
 use anyhow::Context;
 
+#[cfg(not(target_os = "macos"))]
 const NAME: &str = "verbarelay-client";
 
 /// Registers the current executable for autostart (idempotent).
