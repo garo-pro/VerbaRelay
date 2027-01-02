@@ -18,6 +18,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(VR_VULKAN "Build the Vulkan backend module" OFF)
 option(VR_CUDA "Build the CUDA backend module" OFF)
+# macOS only: run the encoder through Core ML (Neural Engine and GPU) when a
+# ggml-<model>-encoder.mlmodelc sits next to the model, otherwise as before.
+option(VR_COREML "Build whisper.cpp with Core ML encoder support (macOS)" OFF)
 option(VR_CPU_ALL_VARIANTS "Build one CPU module per microarchitecture (picked at runtime)" ON)
 set(VR_WHISPER_CPP_TAG "v1.9.5" CACHE STRING "whisper.cpp git tag to build")
 set(VR_WHISPER_CPP_SOURCE_DIR "" CACHE PATH "Use a local whisper.cpp checkout as it is (without our patch) instead of downloading one")
@@ -34,6 +37,14 @@ set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(WHISPER_SDL2 OFF CACHE BOOL "" FORCE)
 set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
+if (VR_COREML)
+    if (NOT APPLE)
+        message(FATAL_ERROR "VR_COREML needs macOS")
+    endif()
+    set(WHISPER_COREML ON CACHE BOOL "" FORCE)
+    # Without an encoder file whisper.cpp keeps working on Metal/CPU.
+    set(WHISPER_COREML_ALLOW_FALLBACK ON CACHE BOOL "" FORCE)
+endif()
 
 if (VR_CUDA AND NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     # Pascal (GTX 10xx) up to Blackwell (RTX 50xx), plus PTX for future GPUs.
@@ -76,7 +87,7 @@ set_target_properties(vr_engine PROPERTIES CXX_VISIBILITY_PRESET hidden)
 # Every backend module that was configured, so that `cmake --build` builds them
 # even though whisper.cpp itself is EXCLUDE_FROM_ALL.
 set(VR_BACKEND_TARGETS "")
-foreach(candidate ggml-vulkan ggml-cuda ggml-metal ggml-blas)
+foreach(candidate ggml-vulkan ggml-cuda ggml-metal ggml-blas whisper.coreml)
     if (TARGET ${candidate})
         list(APPEND VR_BACKEND_TARGETS ${candidate})
     endif()

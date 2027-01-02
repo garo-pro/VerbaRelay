@@ -69,6 +69,8 @@ enum Internal {
     },
     ModelReady(String),
     ModelFailed(String),
+    /// The Core ML encoder for this model file is unpacked.
+    EncoderReady(std::path::PathBuf),
     BenchmarkDone(anyhow::Result<BenchmarkResult>),
 }
 
@@ -275,6 +277,69 @@ impl Agent {
         });
     }
 
+    /// On a Mac, fetches the Core ML encoder of a downloaded model in the background.
+    fn start_encoder_download(&self, spec: &ModelSpec, internal: &mpsc::UnboundedSender<Internal>) {
+        if !crate::coreml::enabled(&self.config) || !self.store.has(spec) {
+            return;
+        }
+        let model_path = self.store.path_of(spec);
+        if crate::coreml::present(&model_path) || crate::coreml::disabled(&model_path) {
+            return;
+        }
+        let Some(encoder) = crate::coreml::find(&spec.name) else {
+            return;
+        };
+        let claim = format!("coreml:{}", encoder.base);
+        if !self.store.claim(&claim) {
+            return;
+        }
+        info!(model = %spec.name, size_mb = encoder.size / 1_000_000, "downloading the Core ML encoder");
+        let store = self.store.clone();
+        let client = self.http.clone();
+        let models_dir = self.paths.models_dir.clone();
+        let internal = internal.clone();
+        tokio::spawn(async move {
+            let result = crate::coreml::download(&client, &models_dir, &encoder).await;
+            store.release(&claim);
+            match result {
+                Ok(_) => {
+                    let _ = internal.send(Internal::EncoderReady(model_path));
+                }
+                Err(e) => warn!(encoder = %encoder.base, "Core ML encoder download failed: {e:#}"),
+            }
+        });
+    }
+
+    /// Loads the model with its new Core ML encoder next to the running worker, so
+    /// jobs go on while Core ML compiles it, and then puts it in the old one's place.
+    /// If it cannot be loaded, the encoder is set aside and everything stays as it was.
+    fn spawn_encoder_switch(&self, model_path: std::path::PathBuf) {
+        let worker = self.worker.clone();
+        let backend = self.config.backend;
+        let threads = self.config.threads;
+        let status = self.status.clone();
+        tokio::spawn(async move {
+            info!(model = %model_path.display(), "preparing the Core ML encoder; the first time this can take several minutes");
+            match WorkerHandle::start(&model_path, backend, threads).await {
+                Ok(fresh) => {
+                    let mut guard = worker.lock().await;
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    *guard = Some(fresh);
+                    info!("the Core ML encoder is in use");
+                }
+                Err(e) => {
+                    warn!("the Core ML encoder could not be loaded, going on without it: {e:#}");
+                    crate::coreml::disable(&model_path);
+                    if let Ok(mut s) = status.lock() {
+                        s.last_error = Some("the Core ML encoder could not be loaded; using Metal only".into());
+                    }
+                }
+            }
+        });
+    }
+
     async fn session(&mut self) -> SessionEnd {
         let Some(credentials) = self.config.credentials.clone() else {
             return SessionEnd::Unauthorized;
@@ -393,6 +458,7 @@ impl Agent {
         // Make sure the model is (being) downloaded.
         let needed = policy.enforced.clone().or_else(|| self.own_model(&policy));
         if let Some(spec) = needed {
+            self.start_encoder_download(&spec, &internal_tx);
             self.start_download(spec, &internal_tx);
         }
 
@@ -544,7 +610,12 @@ impl Agent {
                     Internal::ModelReady(name) => {
                         info!(model = %name, "model ready");
                         let _ = out_tx.send(json_message(&PeerMessage::Models { models: self.model_names(&policy) }));
+                        let spec = policy.enforced.clone().or_else(|| self.own_model(&policy)).filter(|m| m.name == name);
+                        if let Some(spec) = spec {
+                            self.start_encoder_download(&spec, &internal_tx);
+                        }
                     }
+                    Internal::EncoderReady(path) => self.spawn_encoder_switch(path),
                     Internal::ModelFailed(name) => {
                         self.set_status(|s| s.last_error = Some(format!("downloading model {name} failed")));
                     }

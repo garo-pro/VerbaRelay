@@ -2,13 +2,14 @@
 # The setup writes this file to:
 #   Windows: %APPDATA%\verbarelay\config\client.toml
 #   Linux:   ~/.config/verbarelay/client.toml
+#   macOS:   ~/Library/Application Support/verbarelay/client.toml
 # Editing by hand is fine; run `verbarelay-client reload` afterwards.
 
 # Address of the VerbaRelay server.
 server_url = "https://transcribe.example.com:8443"
 # Name of this device on the server.
 device_name = "desktop"
-# Compute backend: "cuda" (NVIDIA), "vulkan" (any GPU) or "cpu".
+# Compute backend: "cuda" (NVIDIA), "vulkan" (any GPU), "metal" (Apple Silicon) or "cpu".
 backend = "cuda"
 # Model used only when the server does not dictate one.
 model = "large-v3-turbo"
@@ -21,6 +22,9 @@ allow_insecure = false
 # Let the server wake the GPU shortly before a job is expected. Short jobs are then
 # done several times faster.
 warm_up = true
+# macOS with Metal only: download the Core ML encoder of the model and run the
+# encoder on the Neural Engine. Ignored elsewhere.
+core_ml = true
 
 # Written by the setup. The token identifies this device; keep it private.
 # [credentials]

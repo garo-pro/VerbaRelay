@@ -440,7 +440,14 @@ impl WorkerHandle {
             });
         }
 
-        match tokio::time::timeout(Duration::from_secs(300), read_event(&mut stdout)).await {
+        // Core ML compiles a new encoder for this Mac on its first load, which takes
+        // minutes for the large models (later loads take seconds).
+        let load_limit = if crate::coreml::present(model_path) {
+            Duration::from_secs(1800)
+        } else {
+            Duration::from_secs(300)
+        };
+        match tokio::time::timeout(load_limit, read_event(&mut stdout)).await {
             Ok(Ok(WorkerEvent::Ready {
                 whisper_version,
                 load_ms,

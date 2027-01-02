@@ -318,8 +318,7 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
     label(&panel, &sizer, "Check for updates every:");
     let mut choices: Vec<String> = INTERVAL_PRESETS.iter().map(|&m| interval_label(m)).collect();
     choices.push("Custom".into());
-    let interval = Choice::builder(&panel).with_choices(choices).build();
-    add_field(&sizer, &interval);
+    let interval = IntervalPicker::new(&panel, &sizer, choices);
     let custom_index = INTERVAL_PRESETS.len() as u32;
     let minutes = config.updates.check_interval_minutes;
     let preset = INTERVAL_PRESETS.iter().position(|&m| m == minutes);
@@ -342,9 +341,12 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
         panel.layout();
     };
     show_custom(preset.is_none());
-    interval.on_selection_changed(move |_| {
-        show_custom(interval.get_selection() == Some(custom_index));
-    });
+    {
+        let picker = interval.clone();
+        interval.on_change(move || {
+            show_custom(picker.selection() == Some(custom_index));
+        });
+    }
 
     let dev = CheckBox::builder(&panel)
         .with_label("Also install development builds")
@@ -376,7 +378,7 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
 
     panel.set_sizer(sizer, true);
     close_on_escape(frame);
-    present(frame, &interval);
+    interval.present_in(frame);
 
     let save_paths = paths.clone();
     save.on_click(move |_| {
@@ -387,7 +389,7 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
                 return;
             }
         };
-        config.updates.check_interval_minutes = match interval.get_selection() {
+        config.updates.check_interval_minutes = match interval.selection() {
             Some(i) if i < custom_index => INTERVAL_PRESETS[i as usize],
             _ => (custom.value().max(0) as u32).clamp(MIN_INTERVAL, MAX_INTERVAL),
         };
@@ -406,6 +408,89 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
         frame.close(true);
     });
     Some(frame)
+}
+
+/// The choice of the update interval.
+///
+/// A drop-down list on Windows and Linux. VoiceOver on macOS does not reliably
+/// announce a pop-up button together with the label in front of it, and it is
+/// awkward to open from the keyboard, so the Mac gets one radio button per
+/// choice instead: each carries its own label and is reached with Tab and the
+/// arrow keys.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+struct IntervalPicker(Choice);
+
+#[cfg(not(target_os = "macos"))]
+impl IntervalPicker {
+    fn new(panel: &Panel, sizer: &BoxSizer, choices: Vec<String>) -> Self {
+        let choice = Choice::builder(panel).with_choices(choices).build();
+        add_field(sizer, &choice);
+        Self(choice)
+    }
+
+    fn set_selection(&self, index: u32) {
+        self.0.set_selection(index);
+    }
+
+    fn selection(&self) -> Option<u32> {
+        self.0.get_selection()
+    }
+
+    fn on_change(&self, handler: impl Fn() + 'static) {
+        self.0.on_selection_changed(move |_| handler());
+    }
+
+    fn present_in(&self, frame: Frame) {
+        present(frame, &self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct IntervalPicker(Vec<RadioButton>);
+
+#[cfg(target_os = "macos")]
+impl IntervalPicker {
+    fn new(panel: &Panel, sizer: &BoxSizer, choices: Vec<String>) -> Self {
+        let buttons: Vec<RadioButton> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let builder = RadioButton::builder(panel).with_label(text);
+                let button = if i == 0 { builder.first_in_group() } else { builder }.build();
+                add_field(sizer, &button);
+                button
+            })
+            .collect();
+        Self(buttons)
+    }
+
+    fn set_selection(&self, index: u32) {
+        if let Some(button) = self.0.get(index as usize) {
+            button.set_value(true);
+        }
+    }
+
+    fn selection(&self) -> Option<u32> {
+        self.0.iter().position(|b| b.get_value()).map(|i| i as u32)
+    }
+
+    fn on_change(&self, handler: impl Fn() + 'static) {
+        let handler = Rc::new(handler);
+        for button in &self.0 {
+            let handler = handler.clone();
+            button.on_selected(move |_| handler());
+        }
+    }
+
+    fn present_in(&self, frame: Frame) {
+        let selected = self.selection().and_then(|i| self.0.get(i as usize)).or(self.0.first());
+        match selected {
+            Some(button) => present(frame, button),
+            None => present(frame, &frame),
+        }
+    }
 }
 
 /// Human readable status of the running client.

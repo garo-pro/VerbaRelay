@@ -41,6 +41,10 @@ pub struct ClientConfig {
     /// for it to leave its power saving state. Written only when off, for older versions.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub warm_up: bool,
+    /// macOS with Metal: download the Core ML encoder of the model and run the encoder
+    /// on the Neural Engine. Written only when off, for older versions.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub core_ml: bool,
     /// Set by enrollment.
     #[serde(default)]
     pub credentials: Option<Credentials>,
@@ -152,6 +156,7 @@ impl ClientConfig {
             ca_certificate: None,
             allow_insecure: false,
             warm_up: true,
+            core_ml: true,
             credentials: None,
             updates: UpdateSettings::default(),
             tones: ToneSettings::default(),

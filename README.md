@@ -95,6 +95,14 @@ The windows use native controls with labelled fields and are fully usable with s
 
 Same as Windows: extract the archive (for example to `~/.local/share/verbarelay-client`) and run `verbarelay-client`. The client registers itself in `~/.config/autostart`.
 
+### macOS (Apple Silicon)
+
+1. Extract `VerbaRelay-<version>-macos-arm64.app.zip` and move `VerbaRelay.app` to the Applications folder. The app is not notarized: open it the first time with Control-click and Open (or remove the quarantine flag with `xattr -dr com.apple.quarantine /Applications/VerbaRelay.app`).
+2. Start it. The setup window is the same as on Windows; Metal is preselected.
+3. The client then runs in the background as a menu bar app: no Terminal window and no Dock icon, only the VerbaRelay icon in the menu bar, whose menu opens the settings, checks for updates and exits the client. It starts at login through `~/Library/LaunchAgents/com.verbarelay.client.plist`. Starting the app again opens the settings. The settings window offers the update interval as radio buttons, which VoiceOver reads with their labels.
+
+With the Metal backend the client also downloads the Core ML encoder of its model (`ggml-<model>-encoder.mlmodelc`, about 1.2 GB for the large models) from the same repository as the models. Core ML runs the encoder on the Neural Engine and the GPU, the decoder stays on Metal. The first load compiles the encoder for this Mac, which can take several minutes; the client keeps working with Metal alone meanwhile and switches when it is ready. If the encoder cannot be used it is renamed to `*.disabled` and not fetched again. `core_ml = false` in `client.toml` turns this off.
+
 ### Linux without a desktop
 
 ```sh
@@ -242,7 +250,7 @@ verbarelay-server tokens list
 
 Statistics include jobs, failures, rejected model overrides, transcribed audio minutes and words (total, per job, per audio minute), waiting time for a free peer, offer response times, transfer times, processing times, time to the first segment, speed relative to real time, and per peer: device, score, online time in percent, finished and failed parts.
 
-Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] dir`) and to stdout, in text or JSON. Clients log to `%LOCALAPPDATA%\verbarelay\data\logs` on Windows and `~/.local/share/verbarelay/logs` on Linux.
+Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] dir`) and to stdout, in text or JSON. Clients log to `%LOCALAPPDATA%\verbarelay\data\logs` on Windows , `~/.local/share/verbarelay/logs` on Linux and `~/Library/Application Support/verbarelay/logs` on macOS.
 
 ## Updates
 
@@ -286,7 +294,8 @@ Every push to `main` publishes a development build. Releases do not wait for mac
 | `verbarelay-client-<v>-windows-x86_64.zip` | Client, engine, CPU and Vulkan backends |
 | `verbarelay-client-<v>-linux-x86_64.zip` | Same for Linux |
 | `verbarelay-client-<v>-linux-aarch64.zip` | Same for Linux on ARM (CPU and Vulkan, no CUDA) |
-| `verbarelay-client-<v>-macos-arm64.zip` | Client, engine, Metal and CPU backends for Apple Silicon |
+| `verbarelay-client-<v>-macos-arm64.zip` | Client, engine, Metal, Core ML and CPU backends for Apple Silicon (used by the updater) |
+| `VerbaRelay-<v>-macos-arm64.app.zip` | The same as a menu bar app, for new installations on a Mac |
 | `verbarelay-cuda-<v>-<os>-x86_64.zip` | CUDA backend with CUDA runtime and cuBLAS |
 | `verbarelay-server-<v>-linux-x86_64.tar.gz` | Server, example configuration, systemd unit |
 | `*.minisig2` | minisign 2 (SLH-DSA) signatures |
