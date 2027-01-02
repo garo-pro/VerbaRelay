@@ -217,22 +217,30 @@ const ID_EXIT: Id = ID_HIGHEST + 3;
 struct Icon {
     icon: TaskBarIcon,
     bitmap: Option<Bitmap>,
+    /// The icon only borrows its menu and copies it each time it opens, so the
+    /// menu has to live as long as the icon. Dropped with the function that
+    /// built it, the icon's next copy read freed memory: on macOS the tray
+    /// process then crashed the second time the icon was clicked. Never freed,
+    /// so it cannot outlive wxWidgets when the process ends either.
+    _menu: std::mem::ManuallyDrop<Menu>,
 }
 
 #[cfg(not(windows))]
 fn new_icon(_tx: &mpsc::Sender<TrayEvent>) -> Icon {
-    let icon = Icon {
-        icon: TaskBarIcon::builder().build(),
-        bitmap: Bitmap::from_rgba(&icon_rgba(), ICON_SIZE, ICON_SIZE),
-    };
-    set_tooltip(&icon, "VerbaRelay");
     let mut menu = Menu::builder()
         .append_item(ID_SETTINGS, "Settings...", "")
         .append_item(ID_CHECK_UPDATES, "Check for updates now", "")
         .append_separator()
         .append_item(ID_EXIT, "Exit", "")
         .build();
-    icon.icon.set_popup_menu(&mut menu);
+    let taskbar = TaskBarIcon::builder().build();
+    taskbar.set_popup_menu(&mut menu);
+    let icon = Icon {
+        icon: taskbar,
+        bitmap: Bitmap::from_rgba(&icon_rgba(), ICON_SIZE, ICON_SIZE),
+        _menu: std::mem::ManuallyDrop::new(menu),
+    };
+    set_tooltip(&icon, "VerbaRelay");
     icon
 }
 

@@ -9,6 +9,7 @@ mod agent;
 mod autostart;
 mod benchmark;
 mod config;
+mod coreml;
 mod detect;
 mod engine;
 #[cfg(feature = "gui")]

@@ -63,6 +63,11 @@ impl ModelStore {
         self.in_progress.lock().unwrap().insert(name.to_string())
     }
 
+    /// Ends a claim made with [`ModelStore::claim`] without downloading a model.
+    pub fn release(&self, name: &str) {
+        self.in_progress.lock().unwrap().remove(name);
+    }
+
     /// Downloads a model unless it is already present. Returns its path.
     pub async fn ensure(&self, client: &reqwest::Client, spec: &ModelSpec) -> anyhow::Result<PathBuf> {
         if self.has(spec) {
