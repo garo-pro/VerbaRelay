@@ -250,7 +250,7 @@ verbarelay-server tokens list
 
 Statistics include jobs, failures, rejected model overrides, transcribed audio minutes and words (total, per job, per audio minute), waiting time for a free peer, offer response times, transfer times, processing times, time to the first segment, speed relative to real time, and per peer: device, score, online time in percent, finished and failed parts.
 
-Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] dir`) and to stdout, in text or JSON. Clients log to `%LOCALAPPDATA%\verbarelay\data\logs` on Windows , `~/.local/share/verbarelay/logs` on Linux and `~/Library/Application Support/verbarelay/logs` on macOS.
+Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] dir`) and to stdout, in text or JSON. Clients log to `%LOCALAPPDATA%\verbarelay\data\logs` on Windows, `~/.local/share/verbarelay/logs` on Linux and `~/Library/Application Support/verbarelay/logs` on macOS.
 
 ## Updates
 
